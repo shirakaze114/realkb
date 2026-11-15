@@ -493,17 +493,7 @@ export class KbSearchIndex {
 			}
 
 			// Remove any existing chunks for this source first
-			const oldRows = this.stmt("SELECT rid FROM chunks WHERE full_hash = ?").all(fullHash) as Array<{
-				rid: number;
-			}>;
-			for (const r of oldRows) {
-				const rid = Number(r.rid);
-				this.stmt("DELETE FROM chunks_fts WHERE rowid = ?").run(rid);
-				if (this.vecAvailable && this.vecDim()) {
-					this.stmt("DELETE FROM chunks_vec WHERE rid = ?").run(BigInt(rid));
-				}
-			}
-			this.stmt("DELETE FROM chunks WHERE full_hash = ?").run(fullHash);
+			this.deleteDocumentChunksLocked(fullHash);
 
 			const filenameTokens = buildFtsIndexTokens(filename);
 
@@ -550,6 +540,26 @@ export class KbSearchIndex {
 				}
 			}
 		});
+	}
+
+	private deleteDocumentChunksLocked(fullHash: string): number {
+		const oldRows = this.stmt("SELECT rid FROM chunks WHERE full_hash = ?").all(fullHash) as Array<{
+			rid: number;
+		}>;
+		for (const r of oldRows) {
+			const rid = Number(r.rid);
+			this.stmt("DELETE FROM chunks_fts WHERE rowid = ?").run(rid);
+			if (this.vecAvailable && this.vecDim()) {
+				this.stmt("DELETE FROM chunks_vec WHERE rid = ?").run(BigInt(rid));
+			}
+		}
+		this.stmt("DELETE FROM chunks WHERE full_hash = ?").run(fullHash);
+		return oldRows.length;
+	}
+
+	/** Remove all indexed chunks, FTS entries, and vectors for a source inside a transaction. */
+	deleteDocumentChunks(fullHash: string): number {
+		return this.tx(() => this.deleteDocumentChunksLocked(fullHash));
 	}
 
 	getChunksForSource(fullHash: string): StoredChunkRow[] {

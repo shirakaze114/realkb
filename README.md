@@ -19,6 +19,8 @@ Local PDF knowledge bases for [Pi](https://github.com/earendil-works/pi) with se
 
 ## Commands
 
+- `/realkb manage` — Open the interactive 2-pane TUI manager (`[1] KBs` to browse/create/rename/delete KBs, toggle connections, inspect/view/import/retry/remove sources, search inside a KB with `/`, and clean up `objects/`; `[2] Jobs` to inspect live import logs, stop, or clear finished jobs)
+- `/realkb search [query]` — Open the interactive TUI search page with top query bar, scope switcher (`Connected`, `All KBs`, or single KB), passage preview, and `Enter` to open full source content at the matched page
 - `/realkb list` — List local KBs, their permanent IDs, connection status, and source counts
 - `/realkb status` — List only the knowledge bases currently connected to this session
 - `/realkb create <name>` — Create a new knowledge base and connect it to the current session
@@ -26,7 +28,7 @@ Local PDF knowledge bases for [Pi](https://github.com/earendil-works/pi) with se
 - `/realkb disconnect [id-or-name]` — Disconnect a KB from the current session
 - `/realkb jobs` — Show active and recent PDF import jobs and their live chunk-embedding progress
 - `/realkb stop [job-id|all]` — Stop a running background PDF import job
-- `/realkb config` — View or update global `approvalMode` (`ask` | `yolo`) and OpenAI-compatible embedding settings (`endpoint`, `model`, `apiKey`, `dimensions`)
+- `/realkb config` / `/realkb settings` — Open Pi's `SettingsList` overlay for global `approvalMode` (`ask` | `yolo`) and OpenAI-compatible embedding settings (plus `/v1/embeddings` connectivity test and session override reset), or pass CLI arguments (`/realkb config approval yolo`, etc.)
 - `/realkb cleanup` — Explicitly remove unreferenced PDFs in `objects/` that are not referenced by any KB
 
 ## Agent Tools

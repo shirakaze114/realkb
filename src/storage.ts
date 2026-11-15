@@ -9,6 +9,7 @@ import {
 	readFileSync,
 	readSync,
 	renameSync,
+	rmSync,
 	statSync,
 	unlinkSync,
 	writeFileSync,
@@ -305,6 +306,53 @@ export async function createKb(name: string, rootDir = defaultRealkbDir()): Prom
 		mkdirSync(join(dir, "index"), { recursive: true, mode: 0o700 });
 		atomicWriteJson(kbMetaPath(rootDir, id), meta);
 		return meta;
+	});
+}
+
+/** Rename an existing KB without changing its permanent numeric ID. */
+export async function renameKb(
+	idOrName: string,
+	newName: string,
+	rootDir = defaultRealkbDir(),
+): Promise<KbMeta> {
+	const trimmed = newName.trim();
+	if (!trimmed) throw new Error("Knowledge base name must not be empty");
+	ensureStorageDirs(rootDir);
+	return withFileLock(rootDir, "state", () => {
+		const kb = resolveKb(rootDir, idOrName);
+		if (!kb) throw new Error(`Knowledge base "${idOrName}" was not found`);
+		const existing = listKbs(rootDir);
+		const dup = existing.find(
+			(k) => k.id !== kb.id && k.name.trim().toLowerCase() === trimmed.toLowerCase(),
+		);
+		if (dup) {
+			throw new Error(`Knowledge base "${dup.name}" already exists (ID ${dup.id})`);
+		}
+		const updated: KbMeta = {
+			...kb,
+			name: trimmed,
+			updatedAt: new Date().toISOString(),
+		};
+		atomicWriteJson(kbMetaPath(rootDir, kb.id), updated);
+		return updated;
+	});
+}
+
+/**
+ * Delete a KB directory (`kbs/<id>/`).
+ * Preserves `state.json` (`lastKbId`) so deleted numeric IDs are never reused,
+ * and preserves shared original files in `objects/` until explicit `/realkb cleanup`.
+ */
+export async function deleteKb(
+	idOrName: string,
+	rootDir = defaultRealkbDir(),
+): Promise<KbMeta> {
+	ensureStorageDirs(rootDir);
+	return withFileLock(rootDir, "import", () => {
+		const kb = resolveKb(rootDir, idOrName);
+		if (!kb) throw new Error(`Knowledge base "${idOrName}" was not found`);
+		rmSync(kbDir(rootDir, kb.id), { recursive: true, force: true });
+		return kb;
 	});
 }
 

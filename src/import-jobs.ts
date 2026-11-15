@@ -90,6 +90,7 @@ export interface ImportJob {
 	id: string;
 	kb: KbMeta;
 	paths: string[];
+	allowExt?: string[];
 	cwd: string;
 	rootDir: string;
 	totalFiles: number;
@@ -101,6 +102,7 @@ export interface ImportJob {
 	progress?: ImportProgressEvent;
 	result?: BatchImportResult;
 	error?: string;
+	logs: string[];
 	readonly abortController: AbortController;
 	promise?: Promise<BatchImportResult>;
 }
@@ -182,6 +184,16 @@ function jobLevel(job: ImportJob): "info" | "warning" | "error" {
 	return "info";
 }
 
+const MAX_JOB_LOG_LINES = 500;
+
+function formatLogStamp(now = Date.now()): string {
+	const d = new Date(now);
+	const hh = String(d.getHours()).padStart(2, "0");
+	const mm = String(d.getMinutes()).padStart(2, "0");
+	const ss = String(d.getSeconds()).padStart(2, "0");
+	return `${hh}:${mm}:${ss}`;
+}
+
 export class ImportJobManager {
 	private nextSeq = 1;
 	private jobs = new Map<string, ImportJob>();
@@ -193,6 +205,30 @@ export class ImportJobManager {
 
 	constructor(pi: ExtensionAPI) {
 		this.pi = pi;
+	}
+
+	private appendLog(job: ImportJob, text: string): void {
+		const stamp = formatLogStamp();
+		for (const rawLine of text.split("\n")) {
+			const line = rawLine.trimEnd();
+			if (!line) continue;
+			job.logs.push(`[${stamp}] ${line}`);
+		}
+		if (job.logs.length > MAX_JOB_LOG_LINES) {
+			job.logs.splice(0, job.logs.length - MAX_JOB_LOG_LINES);
+		}
+	}
+
+	clearFinished(): number {
+		let cleared = 0;
+		for (const [id, job] of this.jobs.entries()) {
+			if (job.status !== "running") {
+				this.jobs.delete(id);
+				cleared++;
+			}
+		}
+		if (cleared > 0) this.emitChange();
+		return cleared;
 	}
 
 	onChange(fn: () => void): () => void {
@@ -238,6 +274,7 @@ export class ImportJobManager {
 			id,
 			kb: params.kb,
 			paths: params.paths,
+			allowExt: params.allowExt,
 			cwd: params.cwd,
 			rootDir: params.rootDir,
 			totalFiles: params.validFileCount,
@@ -245,9 +282,22 @@ export class ImportJobManager {
 			startedAt: Date.now(),
 			background: params.background,
 			notified: false,
+			logs: [],
 			abortController,
 		};
 
+		this.appendLog(
+			job,
+			`Started ${id} → KB ${params.kb.id} ("${params.kb.name}") · ${params.validFileCount} file(s)`,
+		);
+		for (const p of params.paths.slice(0, 10)) {
+			this.appendLog(job, `  path: ${p}`);
+		}
+		if (params.paths.length > 10) {
+			this.appendLog(job, `  ...and ${params.paths.length - 10} more path(s)`);
+		}
+
+		let lastLoggedStageKey = "";
 		job.promise = importPdfsToKb({
 			kbIdOrName: params.kb.id,
 			paths: params.paths,
@@ -258,6 +308,14 @@ export class ImportJobManager {
 			signal: abortController.signal,
 			onProgress: (ev) => {
 				job.progress = ev;
+				const stageKey =
+					ev.stage === "embedding"
+						? `${ev.fileIndex}:${ev.stage}:${ev.embeddedChunks ?? 0}/${ev.totalChunks ?? 0}`
+						: `${ev.fileIndex}:${ev.stage}:${ev.message}`;
+				if (stageKey !== lastLoggedStageKey) {
+					lastLoggedStageKey = stageKey;
+					this.appendLog(job, ev.message);
+				}
 				this.emitChange();
 			},
 		})
@@ -265,6 +323,7 @@ export class ImportJobManager {
 				job.result = batch;
 				job.endedAt = Date.now();
 				job.status = abortController.signal.aborted ? "stopped" : "completed";
+				this.appendLog(job, formatImportBatchSummary(job.rootDir, job.kb, batch));
 				this.emitChange();
 				if (job.background) {
 					this.notifyCompletion(job);
@@ -275,6 +334,7 @@ export class ImportJobManager {
 				job.endedAt = Date.now();
 				job.error = err instanceof Error ? err.message : String(err);
 				job.status = abortController.signal.aborted ? "stopped" : "failed";
+				this.appendLog(job, `${job.status.toUpperCase()}: ${job.error}`);
 				this.emitChange();
 				if (job.background) {
 					this.notifyCompletion(job);
@@ -305,8 +365,10 @@ export class ImportJobManager {
 						return j && j.status === "running" ? [j] : [];
 					})();
 		for (const j of targets) {
+			this.appendLog(j, "Stop requested by user.");
 			j.abortController.abort(new Error("Stopped by user"));
 		}
+		if (targets.length > 0) this.emitChange();
 		return targets;
 	}
 

@@ -3,7 +3,7 @@
 ## Confirmed requirements
 
 - Build a Pi plugin.
-- Ship an agent skill alongside the tools, explaining when and how to use realkb: connecting KBs, importing into an explicit target, searching, reading evidence, locating original PDFs, and citing sources. The skill guides behavior; tool implementations enforce access and approval rules. Skill authoring remains implementation work, not something already completed.
+- Build a Pi plugin (extension-only; no separate bundled skill). Guide agent behavior directly through tool descriptions, `promptGuidelines`, and the `before_agent_start` system prompt section, while tool implementations enforce access and approval rules.
 - V1 accepts PDFs and builds persistent knowledge bases that the agent can search and read.
 - Support multiple knowledge bases, each containing its own sources (imported documents).
 - A Pi session can connect to zero, one, or multiple KBs. The agent may access only the KBs connected to that session; no connected KBs means no KB access.
@@ -196,12 +196,11 @@ Search text
 
 ## Future scope — not for v1
 
-- **TODO — Interactive TUI Manager (`/realkb` or `/realkb manage`)**: Spawn an interactive TUI overlay (modeled after `realtasks`'s `/tasks` TUI) to browse KBs, inspect/remove sources, view running/completed import job logs, and toggle session connections interactively.
+- **Implemented (`/realkb manage`, `/realkb search`, & `/realkb config`)**: Interactive 2-pane, 2-tab TUI overlay (`/realkb manage`, modeled after `realtasks`'s `/tasks` TUI) to browse/create/rename/delete KBs, inspect/view/import/retry/remove sources, search within a KB (`/`), toggle session connections, run `objects/` cleanup, and view/control import job logs; dedicated `/realkb search [query]` TUI page with scope switching, passage preview, and full source content viewer (`Enter`); separate `SettingsList` overlay for `/realkb config` / `/realkb settings`.
 - Zotero-connect.
 - Knowledge-connect (meaning and scope to be clarified).
 - Per-KB embedding-model selection and multi-model retrieval.
 - Document-summary generation/embedding and summary-first retrieval.
-- An in-Pi interface for managing the KB and sources, with possible commands such as `/realkb manage` and `/realkb import`. These are future UI ideas, not required for V1.
 
 ## User context
 
@@ -257,4 +256,4 @@ Chunking uses a deterministic, structure- and sentence-aware pipeline without ex
 
 ## Handoff
 
-All core V1 product and design decisions are now confirmed in this document. No plugin or skill implementation has begun yet. When implementation starts, build the Pi extension (`realkb_*` tools and `/realkb` commands), the storage/extraction/chunking/search engine under `~/.pi/agent/realkb/`, and the bundled Pi skill teaching KB connection, directory inspection before import, hybrid retrieval, and citation formatting.
+All core V1 product and design decisions are confirmed in this document. `realkb` ships as a Pi extension (`realkb_*` tools, `/realkb` commands, `before_agent_start` system prompt section, and `promptGuidelines`) backed by the storage/extraction/chunking/search engine under `~/.pi/agent/realkb/`, without a separate Pi skill.

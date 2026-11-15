@@ -1,5 +1,3 @@
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { StringEnum } from "@earendil-works/pi-ai";
 import {
 	DEFAULT_MAX_BYTES,
@@ -58,11 +56,13 @@ import {
 	listSourcesInKb,
 	resolveKb,
 } from "../../src/storage.ts";
-
-const HERE = dirname(fileURLToPath(import.meta.url));
-const SKILLS_DIR = join(HERE, "..", "..", "skills");
+import { openManageOverlay } from "./manage-ui.ts";
+import { openSearchOverlay } from "./search-ui.ts";
+import { openSettingsOverlay } from "./settings-ui.ts";
 
 const SUBCOMMANDS: Array<{ name: string; description: string }> = [
+	{ name: "manage", description: "Open the interactive TUI manager for KBs, sources, and import jobs" },
+	{ name: "search", description: "Open the interactive TUI search page: /realkb search [query]" },
 	{ name: "list", description: "List local knowledge bases and their session connection status" },
 	{ name: "status", description: "List knowledge bases currently connected to this session" },
 	{ name: "create", description: "Create a new knowledge base: /realkb create <name>" },
@@ -82,6 +82,10 @@ const SUBCOMMANDS: Array<{ name: string; description: string }> = [
 	{
 		name: "config",
 		description: "View or update global realkb settings (approval mode, embedding endpoint/model)",
+	},
+	{
+		name: "settings",
+		description: "Open global realkb settings UI (alias for /realkb config)",
 	},
 	{
 		name: "cleanup",
@@ -152,7 +156,7 @@ export default function realkbExtension(pi: ExtensionAPI): void {
 			const running = jobManager.runningJobs();
 
 			let base: string | undefined;
-			if (allKbs.length > 0 || connected.length > 0 || running.length > 0) {
+			if (connected.length > 0) {
 				base = `·📚 ${connected.length}`;
 			}
 
@@ -239,10 +243,6 @@ export default function realkbExtension(pi: ExtensionAPI): void {
 	// ---------------------------------------------------------------------------
 	// Lifecycle Events
 	// ---------------------------------------------------------------------------
-
-	pi.on("resources_discover", () => ({
-		skillPaths: [SKILLS_DIR],
-	}));
 
 	pi.registerMarkdownTransformer((markdown) => linkifyCitationsInMarkdown(markdown, getRootDir()));
 
@@ -865,7 +865,7 @@ export default function realkbExtension(pi: ExtensionAPI): void {
 		name: "realkb_read",
 		label: "realkb read",
 		description:
-			"Read a passage (by chunk index ± neighbors) or a PDF page / page range from a connected knowledge base. Accepts citation syntax (`[rkb:001_c676ea9p7]`, `001_c676ea9p7`) or colon syntax (`001:c676ea9p7`).",
+			"Read a passage (by chunk index ± neighbors) or a PDF page / page range from a connected knowledge base. Accepts citation syntax (`[rkb:001_c676ea9p7]`, `001_c676ea9p7`) or colon syntax (`001:c676ea9p7`). Extracted text preserves `[FIG pX-Y]` figure markers without OCR; direct the user to the clickable citation link when visual inspection of figures or scanned pages is needed.",
 		promptSnippet: "Read surrounding chunks or PDF pages for a source in a connected KB",
 		parameters: Type.Object({
 			ref: Type.String({
@@ -1046,6 +1046,37 @@ export default function realkbExtension(pi: ExtensionAPI): void {
 				ctx.ui.notify(`realkb: saved embedding.dimensions = ${cfg.embedding.dimensions}`, "info");
 				return;
 			}
+			if (key === "batch-size" || key === "batchsize") {
+				const n = Number.parseInt(val, 10);
+				if (!Number.isInteger(n) || n < 1 || n > 128) {
+					ctx.ui.notify("Usage: /realkb config batch-size <1..128>", "warning");
+					return;
+				}
+				cfg.embedding.batchSize = n;
+				saveConfig(cfg, rootDir);
+				ctx.ui.notify(`realkb: saved embedding.batchSize = ${cfg.embedding.batchSize}`, "info");
+				return;
+			}
+			if (key === "timeout" || key === "timeout-ms" || key === "timeoutms") {
+				const n = Number.parseInt(val, 10);
+				if (!Number.isInteger(n) || n < 1000 || n > 300_000) {
+					ctx.ui.notify("Usage: /realkb config timeout-ms <1000..300000>", "warning");
+					return;
+				}
+				cfg.embedding.timeoutMs = n;
+				saveConfig(cfg, rootDir);
+				ctx.ui.notify(`realkb: saved embedding.timeoutMs = ${cfg.embedding.timeoutMs}`, "info");
+				return;
+			}
+			if (key === "query-instruction" || key === "queryinstruction") {
+				cfg.embedding.queryInstruction = val;
+				saveConfig(cfg, rootDir);
+				ctx.ui.notify(
+					`realkb: saved embedding.queryInstruction = ${cfg.embedding.queryInstruction ? `"${cfg.embedding.queryInstruction}"` : "(none)"}`,
+					"info",
+				);
+				return;
+			}
 			if (key === "reset-session-approvals") {
 				sessionState.resetSessionApprovalOverrides();
 				persistSessionState();
@@ -1054,104 +1085,27 @@ export default function realkbExtension(pi: ExtensionAPI): void {
 			}
 
 			ctx.ui.notify(
-				"Usage: /realkb config [approval <ask|yolo> | endpoint <url> | model <id> | api-key <$ENV_VAR|key> | dimensions <n> | reset-session-approvals]",
+				"Usage: /realkb config [approval <ask|yolo> | endpoint <url> | model <id> | api-key <$ENV_VAR|key> | dimensions <n> | batch-size <n> | timeout-ms <n> | query-instruction <text> | reset-session-approvals]",
 				"info",
 			);
 			return;
 		}
 
-		if (!ctx.hasUI) {
+		if (!ctx.hasUI || ctx.mode !== "tui") {
 			ctx.ui.notify(formatConfigSummary(cfg), "info");
 			return;
 		}
 
-		for (;;) {
-			const overrides = sessionState.getApprovalOverrides();
-			const activeOverrides = [
-				overrides.connect ? "connections" : "",
-				overrides.import ? "imports" : "",
-			].filter(Boolean);
-
-			const menuItems = [
-				`Global approval mode: ${cfg.approvalMode} (toggle ask / yolo)`,
-				`Embedding endpoint: ${normalizeEndpoint(cfg.embedding.endpoint) || "(not set)"}`,
-				`Embedding model: ${cfg.embedding.model || "(not set)"}`,
-				`Embedding API key: ${maskSecret(cfg.embedding.apiKey)}`,
-				`Embedding dimensions: ${cfg.embedding.dimensions}`,
-				`Query instruction: ${cfg.embedding.queryInstruction ? "configured" : "(empty)"}`,
-				`Reset session approval overrides (${activeOverrides.length > 0 ? activeOverrides.join(", ") : "none"})`,
-				"Done",
-			];
-
-			const pick = await ctx.ui.select("realkb configuration", menuItems);
-			if (!pick || pick === "Done") break;
-
-			if (pick.startsWith("Global approval mode:")) {
-				cfg.approvalMode = cfg.approvalMode === "ask" ? "yolo" : "ask";
-				saveConfig(cfg, rootDir);
-				ctx.ui.notify(`realkb: global approvalMode set to "${cfg.approvalMode}"`, "info");
-			} else if (pick.startsWith("Embedding endpoint:")) {
-				const next = await ctx.ui.input(
-					"OpenAI-compatible embedding base URL (e.g. https://api.openai.com/v1):",
-					cfg.embedding.endpoint,
-				);
-				if (next !== undefined) {
-					cfg.embedding.endpoint = next.trim();
-					saveConfig(cfg, rootDir);
-				}
-			} else if (pick.startsWith("Embedding model:")) {
-				const next = await ctx.ui.input(
-					"Embedding model ID (e.g. text-embedding-3-large or Qwen/Qwen3-Embedding-8B):",
-					cfg.embedding.model,
-				);
-				if (next !== undefined) {
-					cfg.embedding.model = next.trim();
-					saveConfig(cfg, rootDir);
-				}
-			} else if (pick.startsWith("Embedding API key:")) {
-				const next = await ctx.ui.input(
-					"API key or env variable reference (e.g. $OPENAI_API_KEY or env:OPENAI_API_KEY):",
-					cfg.embedding.apiKey.startsWith("$") || cfg.embedding.apiKey.startsWith("env:")
-						? cfg.embedding.apiKey
-						: "",
-				);
-				if (next !== undefined) {
-					cfg.embedding.apiKey = next.trim();
-					saveConfig(cfg, rootDir);
-				}
-			} else if (pick.startsWith("Embedding dimensions:")) {
-				const next = await ctx.ui.input(
-					"Embedding vector dimensions (32..8192):",
-					String(cfg.embedding.dimensions),
-				);
-				if (next !== undefined) {
-					const parsed = Number.parseInt(next.trim(), 10);
-					if (Number.isInteger(parsed) && parsed >= 32 && parsed <= 8192) {
-						cfg.embedding.dimensions = parsed;
-						saveConfig(cfg, rootDir);
-					} else {
-						ctx.ui.notify("Dimensions must be an integer between 32 and 8192.", "warning");
-					}
-				}
-			} else if (pick.startsWith("Query instruction:")) {
-				const next = await ctx.ui.input(
-					"Query instruction prefix (leave empty for none):",
-					cfg.embedding.queryInstruction,
-				);
-				if (next !== undefined) {
-					cfg.embedding.queryInstruction = next;
-					saveConfig(cfg, rootDir);
-				}
-			} else if (pick.startsWith("Reset session approval overrides")) {
-				sessionState.resetSessionApprovalOverrides();
-				persistSessionState();
-				ctx.ui.notify("realkb: reset session approval overrides", "info");
-			}
-		}
+		await openSettingsOverlay({
+			ctx,
+			rootDir,
+			sessionState,
+			persistSessionState,
+		});
 	};
 
 	pi.registerCommand("realkb", {
-		description: "Manage PDF knowledge bases: create, connect, disconnect, list, config, cleanup",
+		description: "Manage PDF knowledge bases: manage (TUI), search (TUI), list, create, connect, disconnect, jobs, stop, config, settings, cleanup",
 		getArgumentCompletions: (prefix: string): AutocompleteItem[] | null => {
 			const trimmed = prefix.trimStart();
 			if (!trimmed.includes(" ")) {
@@ -1203,6 +1157,30 @@ export default function realkbExtension(pi: ExtensionAPI): void {
 			const spaceIdx = trimmed.indexOf(" ");
 			const sub = (spaceIdx < 0 ? trimmed : trimmed.slice(0, spaceIdx)).toLowerCase() || "list";
 			const rest = spaceIdx < 0 ? "" : trimmed.slice(spaceIdx + 1).trim();
+
+			if (sub === "manage") {
+				await openManageOverlay({
+					ctx,
+					rootDir,
+					sessionState,
+					jobManager,
+					persistSessionState,
+					onRefreshStatus: () => refreshStatus(ctx),
+				});
+				return;
+			}
+
+			if (sub === "search") {
+				await openSearchOverlay({
+					ctx,
+					rootDir,
+					sessionState,
+					persistSessionState,
+					onRefreshStatus: () => refreshStatus(ctx),
+					initialQuery: rest,
+				});
+				return;
+			}
 
 			if (sub === "list") {
 				const kbs = listKbs(rootDir);
@@ -1407,7 +1385,7 @@ export default function realkbExtension(pi: ExtensionAPI): void {
 				return;
 			}
 
-			if (sub === "config") {
+			if (sub === "config" || sub === "settings") {
 				await handleConfigCommand(rest, ctx);
 				return;
 			}
@@ -1422,7 +1400,7 @@ export default function realkbExtension(pi: ExtensionAPI): void {
 			}
 
 			ctx.ui.notify(
-				"realkb subcommands: list, status, create <name>, connect [id-or-name], disconnect [id-or-name], jobs, stop [id|all], config, cleanup",
+				"realkb subcommands: manage, search [query], list, status, create <name>, connect [id-or-name], disconnect [id-or-name], jobs, stop [id|all], config, settings, cleanup",
 				"info",
 			);
 		},

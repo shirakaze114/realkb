@@ -329,6 +329,7 @@ describe("import pipeline, hybrid search, read, source_info, and Pi extension", 
 		for (const h of handlers.get("session_start") ?? []) {
 			await h({ type: "session_start", reason: "startup" }, mockCtx);
 		}
+		assert.equal(statusUpdates.get("realkb"), undefined);
 
 		// 1. User declines realkb_create when choice index = 1 ("No")
 		nextSelectIndex = 1;
@@ -434,5 +435,9 @@ describe("import pipeline, hybrid search, read, source_info, and Pi extension", 
 			.get("realkb_search")!
 			.execute("call-7", { query: "Graph coloring register allocation", kbs: ["001"] }, undefined, undefined, mockCtx);
 		assert.ok((mdSearch.details as any).hits.some((h: any) => h.filename === "compiler-notes.md"));
+
+		// 7. Disconnecting all KBs clears the status bar indicator even when KBs exist on disk
+		await commands.get("realkb")!.handler("disconnect 001", mockCtx);
+		assert.equal(statusUpdates.get("realkb"), undefined);
 	});
 });

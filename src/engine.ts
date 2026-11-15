@@ -1,5 +1,5 @@
 import { basename, extname } from "node:path";
-import { statSync } from "node:fs";
+import { existsSync, rmSync, statSync } from "node:fs";
 import { chunkDocumentPages } from "./chunker.ts";
 import { defaultRealkbDir, loadConfig, type RealkbConfig } from "./config.ts";
 import { type ChunkSearchHit, KbSearchIndex, type StoredChunkRow } from "./db.ts";
@@ -27,6 +27,7 @@ import {
 	resolveSourceInKb,
 	saveSourceMeta,
 	saveSourcePages,
+	sourceDir,
 	type SourceMeta,
 	type SupportedSourceExt,
 } from "./storage.ts";
@@ -1130,6 +1131,43 @@ export function getSourceInfo(ref: string, rootDir = defaultRealkbDir()): Source
 		pdfPath,
 		pdfUrl,
 	};
+}
+
+/**
+ * Remove a source from a KB: deletes its indexed chunks from `index/search.sqlite`
+ * and removes `sources/<fullHash>/`. Shared original bytes in `objects/` are preserved
+ * until explicit `/realkb cleanup`.
+ */
+export async function removeSourceFromKb(
+	kbIdOrName: string,
+	sourceHashOrPrefix: string,
+	rootDir = defaultRealkbDir(),
+): Promise<{ kb: KbMeta; source: SourceMeta; deletedChunks: number }> {
+	ensureStorageDirs(rootDir);
+	return withFileLock(rootDir, "import", () => {
+		const kb = resolveKb(rootDir, kbIdOrName);
+		if (!kb) {
+			throw new Error(`Knowledge base "${kbIdOrName}" was not found.`);
+		}
+		const source = resolveSourceInKb(rootDir, kb.id, sourceHashOrPrefix);
+		if (!source) {
+			throw new Error(`Source "${sourceHashOrPrefix}" was not found in KB ${kb.id} ("${kb.name}").`);
+		}
+
+		let deletedChunks = 0;
+		const dbPath = kbIndexDbPath(rootDir, kb.id);
+		if (existsSync(dbPath)) {
+			const idx = new KbSearchIndex(dbPath);
+			try {
+				deletedChunks = idx.deleteDocumentChunks(source.fullHash);
+			} finally {
+				idx.close();
+			}
+		}
+
+		rmSync(sourceDir(rootDir, kb.id, source.fullHash), { recursive: true, force: true });
+		return { kb, source, deletedChunks };
+	});
 }
 
 /**

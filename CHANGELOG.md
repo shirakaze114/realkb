@@ -2,6 +2,20 @@
 
 All notable changes to `realkb` will be documented in this file.
 
+## [0.2.2] - 2026-11-15
+
+### Added
+- **Interactive TUI Manager (`/realkb manage`)**: Two-pane, two-tab overlay (`[1] KBs` and `[2] Jobs`, modeled after `realtasks`) for toggling session connections, creating/renaming/deleting KBs (preserving `state.json` IDs and `objects/`), inspecting/viewing (`Enter`)/importing/retrying/removing sources, running manual hybrid KB search (`/` or `s`), running `objects/` cleanup, and viewing live scrolling import job logs (`stop` / `clear`).
+- **Interactive TUI Search Page (`/realkb search [query]`)**: Dedicated search overlay with query input bar, KB scope switcher (`Connected`, `All KBs`, or single KB), 2-pane hit list + wrapped passage preview, session connection toggle (`c`), citation copy (`p`), and full source content viewer (`Enter`, jumping directly to the matched page).
+- **Pi-native Settings UI (`/realkb config`, `/realkb settings`)**: Separate `SettingsList` overlay with inline input submenus, `batchSize` / `timeoutMs` / `queryInstruction` editing, live `/v1/embeddings` connectivity testing, and session approval override reset (while preserving CLI shortcuts).
+- **Storage & index helpers**: Added `renameKb`, `deleteKb`, `removeSourceFromKb`, and `KbSearchIndex.deleteDocumentChunks`.
+
+### Fixed
+- **Status bar indicator**: Hide `·📚 0` when 0 knowledge bases are connected in the current session (only show `·📚 <count>` when 1+ KBs are connected, or `·📚 <spinner> <job>` while an import job is running).
+
+### Changed
+- **Extension-only packaging**: Removed the bundled `skills/realkb/SKILL.md` and `resources_discover` skill registration so `realkb` acts purely as a Pi extension (via tool definitions, `promptGuidelines`, and `before_agent_start`), matching `realctx`.
+
 ## [0.2.1] - 2026-11-06
 
 ### Added
