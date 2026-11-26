@@ -8,6 +8,7 @@ import {
 	importPdfsToKb,
 } from "./engine.ts";
 import { formatCitation, type KbMeta } from "./storage.ts";
+import type { SummarizeDocument } from "./summary.ts";
 
 export const REALKB_NOTIFICATION_TYPE = "realkb-notification";
 export const REALKB_DOCK_WIDGET = "realkb-dock";
@@ -53,7 +54,7 @@ export function formatImportBatchSummary(_rootDir: string, kb: KbMeta, batch: Ba
 					: "";
 			const figNote = item.figureCount ? `, ${item.figureCount} figure marker(s)` : "";
 			lines.push(
-				`- ${cit} "${item.filename}" — ${item.usableTextPages}/${item.pageCount} usable page(s), ${item.chunkCount} chunk(s)${figNote}${unreadableNote}`,
+				`- ${cit} "${item.filename}" — ${item.usableTextPages}/${item.pageCount} usable page(s), ${item.chunkCount} chunk(s)${figNote}${unreadableNote}${item.summaryWarning ? ` ⚠ ${item.summaryWarning}` : ""}`,
 			);
 		}
 	}
@@ -130,6 +131,8 @@ function stageLabel(stage: ImportStage): string {
 			return "chunking";
 		case "embedding":
 			return "embedding";
+		case "summarizing":
+			return "summarizing";
 		case "indexing":
 			return "indexing";
 		case "file_done":
@@ -266,6 +269,7 @@ export class ImportJobManager {
 		cwd: string;
 		rootDir: string;
 		config: RealkbConfig;
+		summarize?: SummarizeDocument;
 		background: boolean;
 	}): ImportJob {
 		const id = `imp-${this.nextSeq++}`;
@@ -305,6 +309,7 @@ export class ImportJobManager {
 			cwd: params.cwd,
 			rootDir: params.rootDir,
 			config: params.config,
+			summarize: params.summarize,
 			signal: abortController.signal,
 			onProgress: (ev) => {
 				job.progress = ev;

@@ -1,5 +1,10 @@
+import { realpathSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { StringEnum } from "@earendil-works/pi-ai";
 import {
+	BorderedLoader,
 	DEFAULT_MAX_BYTES,
 	DEFAULT_MAX_LINES,
 	formatSize,
@@ -21,11 +26,14 @@ import {
 	normalizeEndpoint,
 	type RealkbConfig,
 	saveConfig,
+	summaryModelLabel,
 } from "../../src/config.ts";
 import {
+	backfillKbSummaries,
 	getSourceInfo,
 	linkifyCitationsInMarkdown,
 	readFromKb,
+	rebuildKbVectors,
 	searchConnectedKbs,
 } from "../../src/engine.ts";
 import {
@@ -59,10 +67,13 @@ import {
 import { openManageOverlay } from "./manage-ui.ts";
 import { openSearchOverlay } from "./search-ui.ts";
 import { openSettingsOverlay } from "./settings-ui.ts";
+import { createPiSummarizer, findSummaryModel } from "./summarizer.ts";
 
 const SUBCOMMANDS: Array<{ name: string; description: string }> = [
 	{ name: "manage", description: "Open the interactive TUI manager for KBs, sources, and import jobs" },
 	{ name: "search", description: "Open the interactive TUI search page: /realkb search [query]" },
+	{ name: "summaries", description: "Generate missing summaries with your chosen Pi model: /realkb summaries <kb>" },
+	{ name: "rebuild-vectors", description: "Re-embed stored text with the configured service: /realkb rebuild-vectors <kb>" },
 	{ name: "list", description: "List local knowledge bases and their session connection status" },
 	{ name: "status", description: "List knowledge bases currently connected to this session" },
 	{ name: "create", description: "Create a new knowledge base: /realkb create <name>" },
@@ -81,7 +92,7 @@ const SUBCOMMANDS: Array<{ name: string; description: string }> = [
 	},
 	{
 		name: "config",
-		description: "View or update global realkb settings (approval mode, embedding endpoint/model)",
+		description: "View or update global realkb settings (approvals, summary model, embeddings)",
 	},
 	{
 		name: "settings",
@@ -104,35 +115,61 @@ function textContent(text: string) {
 	return [{ type: "text" as const, text: finalText }];
 }
 
-function buildSystemPromptSection(rootDir: string, connectedKbIds: string[]): string {
-	const allKbs = listKbs(rootDir);
-	const byId = new Map(allKbs.map((k) => [k.id, k]));
-	const connectedKbs = connectedKbIds
-		.map((id) => byId.get(id))
-		.filter((k): k is KbMeta => Boolean(k));
+const AGENT_GUIDE_PATH = resolve(dirname(fileURLToPath(import.meta.url)), "../../docs/agent.md");
 
-	const lines: string[] = [
-		"Local PDF knowledge bases (`realkb`):",
-		`- Storage directory: \`${rootDir}\``,
-	];
+const REALKB_TOOL_NAMES = [
+	"realkb_list",
+	"realkb_create",
+	"realkb_connect",
+	"realkb_import",
+	"realkb_search",
+	"realkb_read",
+	"realkb_source_info",
+] as const;
 
-	if (connectedKbs.length === 0) {
-		lines.push(
-			"- Connected KBs in this session: none (no KB search/read access until a KB is connected via `realkb_connect` or `/realkb connect`).",
-		);
-	} else {
-		lines.push(
-			`- Connected KBs in this session (${connectedKbs.length}): ${connectedKbs.map((k) => `\`${k.id}\` ("${k.name}")`).join(", ")}.`,
-		);
+function tryRealpath(p: string): string {
+	try {
+		return realpathSync(p);
+	} catch {
+		return p;
 	}
+}
 
-	lines.push(
-		"- Only connected KBs can be searched (`realkb_search`) or read (`realkb_read`). Use `realkb_list` to see available KBs and `realkb_connect` to connect or disconnect KBs.",
-		"- Before calling `realkb_import` on a directory, inspect its contents (including subfolders) and flag any unexpected or non-PDF files; only PDF-only directories (ignoring dot-files/folders like `.DS_Store` and `.git`) may be imported unless `allow_ext` is explicitly passed.",
-		"- Always cite facts taken from a knowledge base using bare `[rkb:<kbId>_<shortHash>]` for a document or `[rkb:<kbId>_<shortHash>p<page>]` for a 1-based page (for example, `[rkb:001_c676ea9p7]`). Do NOT wrap `[rkb:...]` in Markdown links or `file://` URLs yourself — Pi's TUI frontend automatically renders bare `[rkb:...]` tags as compact clickable links.",
-	);
+function isAgentGuideReadPath(rawPath: unknown, cwd: string): boolean {
+	if (typeof rawPath !== "string") return false;
+	let s = rawPath.trim();
+	if (s.length >= 2 && ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'")))) {
+		s = s.slice(1, -1).trim();
+	}
+	if (!s) return false;
+	if (s === "~") s = homedir();
+	else if (s.startsWith("~/") || s.startsWith("~\\")) s = join(homedir(), s.slice(2));
+	const resolved = resolve(cwd, s);
+	if (resolved === AGENT_GUIDE_PATH) return true;
+	return tryRealpath(resolved) === tryRealpath(AGENT_GUIDE_PATH);
+}
 
-	return lines.join("\n");
+function buildSystemPromptSection(): string {
+	return [
+		"realkb (local PDF/Markdown/text knowledge bases — read this guide only when the user asks about `kb`, `realkb`, knowledge bases, saved PDFs/papers, or `[rkb:...]` citations):",
+		`- Agent guide: ${AGENT_GUIDE_PATH} (reading this file with \`read\` activates the \`realkb_*\` tools)`,
+	].join("\n");
+}
+
+async function runKbMaintenance<T>(ctx: ExtensionCommandContext, title: string, run: (signal?: AbortSignal) => Promise<T>): Promise<T | undefined> {
+	if (!ctx.hasUI || ctx.mode !== "tui") return run(ctx.signal);
+	type Outcome = { result: T } | { error: unknown } | undefined;
+	const outcome = await ctx.ui.custom<Outcome>((tui, theme, _keys, done) => {
+		const loader = new BorderedLoader(tui, theme, title);
+		loader.onAbort = () => done(undefined);
+		void run(loader.signal).then(
+			(result) => { if (!loader.signal.aborted) done({ result }); },
+			(error) => { if (!loader.signal.aborted) done({ error }); },
+		);
+		return loader;
+	});
+	if (outcome && "error" in outcome) throw outcome.error;
+	return outcome?.result;
 }
 
 export default function realkbExtension(pi: ExtensionAPI): void {
@@ -144,6 +181,16 @@ export default function realkbExtension(pi: ExtensionAPI): void {
 
 	const persistSessionState = (): void => {
 		pi.appendEntry(REALKB_SESSION_ENTRY_TYPE, sessionState.toEntryData());
+	};
+
+	const refreshSummaryStatus = (ctx: ExtensionContext): void => {
+		if (!ctx.hasUI) return;
+		const config = loadConfig(getRootDir()).summary;
+		const needsSummarizer = config.mode === "unconfigured" ||
+			(config.mode === "model" && !findSummaryModel(config, ctx.modelRegistry));
+		ctx.ui.setStatus("realkb-summary", needsSummarizer
+			? ctx.ui.theme.fg("error", "·📚 NEED SUMMARIZER — /realkb config")
+			: undefined);
 	};
 
 	const refreshStatus = (ctx: ExtensionContext): void => {
@@ -259,13 +306,30 @@ export default function realkbExtension(pi: ExtensionAPI): void {
 		},
 	);
 
+	const activateRealkbTools = (): void => {
+		if (typeof pi.getActiveTools !== "function" || typeof pi.setActiveTools !== "function") {
+			return;
+		}
+		const active = pi.getActiveTools();
+		const missing = REALKB_TOOL_NAMES.filter((name) => !active.includes(name));
+		if (missing.length > 0) {
+			pi.setActiveTools([...active, ...missing]);
+		}
+	};
+
 	pi.on("session_start", (event, ctx) => {
 		jobManager.ctx = ctx;
 		ensureStorageDirs(getRootDir());
 		syncSessionFromContext(ctx, event.reason);
+		refreshSummaryStatus(ctx);
 		disposeDock?.();
 		disposeDock = installRealkbDock(jobManager, ctx, () => refreshStatus(ctx));
+		if (typeof pi.getActiveTools === "function" && !pi.getActiveTools().includes("read")) {
+			activateRealkbTools();
+		}
 	});
+
+	pi.on("model_select", (_event, ctx) => refreshSummaryStatus(ctx));
 
 	pi.on("session_shutdown", () => {
 		disposeDock?.();
@@ -315,12 +379,16 @@ export default function realkbExtension(pi: ExtensionAPI): void {
 		};
 	});
 
+	pi.on("tool_result", (event, ctx) => {
+		if (event.isError || event.toolName !== "read") return;
+		const input = event.input as { path?: unknown } | undefined;
+		if (isAgentGuideReadPath(input?.path, ctx.cwd)) {
+			activateRealkbTools();
+		}
+	});
+
 	pi.on("before_agent_start", (event) => {
-		const rootDir = getRootDir();
-		event.systemPromptOptions.sections.realkb = buildSystemPromptSection(
-			rootDir,
-			sessionState.getConnectedKbs(),
-		);
+		event.systemPromptOptions.sections.realkb = buildSystemPromptSection();
 	});
 
 	// ---------------------------------------------------------------------------
@@ -328,7 +396,10 @@ export default function realkbExtension(pi: ExtensionAPI): void {
 	// ---------------------------------------------------------------------------
 
 	const reg = <T extends TSchema>(def: ToolDefinition<T>): void => {
-		pi.registerTool(def);
+		pi.registerTool({
+			...def,
+			defaultActive: false,
+		});
 	};
 
 	reg({
@@ -336,7 +407,6 @@ export default function realkbExtension(pi: ExtensionAPI): void {
 		label: "realkb list",
 		description:
 			"List local knowledge bases (ID, name, and whether each KB is connected to the current session). Does not expose document titles or contents of disconnected KBs.",
-		promptSnippet: "List local PDF knowledge bases and their current-session connection status",
 		parameters: Type.Object({}),
 		async execute(_id, _params, _signal, _onUpdate, ctx) {
 			const rootDir = getRootDir();
@@ -386,7 +456,6 @@ export default function realkbExtension(pi: ExtensionAPI): void {
 		label: "realkb create",
 		description:
 			"Create a new local PDF knowledge base with a permanent numeric ID (e.g. 001, 002). Asks the user for approval by default and connects the new KB to the current session unless connect=false.",
-		promptSnippet: "Create a new PDF knowledge base",
 		parameters: Type.Object({
 			name: Type.String({
 				minLength: 1,
@@ -449,7 +518,6 @@ export default function realkbExtension(pi: ExtensionAPI): void {
 		label: "realkb connect",
 		description:
 			"Connect or disconnect one or more knowledge bases (by ID like '001' or by name) for the current session. Connecting asks for user approval by default.",
-		promptSnippet: "Connect or disconnect knowledge bases for the current session",
 		parameters: Type.Object({
 			kbs: Type.Array(Type.String({ minLength: 1 }), {
 				minItems: 1,
@@ -548,12 +616,6 @@ export default function realkbExtension(pi: ExtensionAPI): void {
 		label: "realkb import",
 		description:
 			"Import files (`.pdf`, `.md`, `.txt`) or directories (recursively) into an explicit target knowledge base. Single specific file paths (`.pdf`, `.md`, `.txt`) are imported directly without needing `allow_ext`. Directories only import `.pdf` files by default unless `allow_ext` (e.g. `['md', 'txt']`) is specified; any disallowed files in a directory are rejected. Asks for user approval by default and connects the target KB if not already connected. Automatically runs in the background when importing 2 or more files (or when `run_in_background: true`), showing live progress in the TUI dock and delivering one `<realkb-notification>` when finished.",
-		promptSnippet: "Import .pdf, .md, or .txt files or directories into an explicit target KB (background by default for 2+ files)",
-		promptGuidelines: [
-			"Before calling realkb_import on a directory, inspect its contents (including subfolders). Directories only allow `.pdf` by default; pass `allow_ext: ['md', 'txt']` if the user wants `.md` or `.txt` files from a directory, and flag any unexpected files rather than importing a mixed directory.",
-			"Single specific `.pdf`, `.md`, or `.txt` file paths do not require `allow_ext`.",
-			"realkb_import defaults to `run_in_background: true` when importing 2+ files (or if a single file exceeds `timeout`), sending a `<realkb-notification>` when finished; do not poll in a loop while waiting.",
-		],
 		parameters: Type.Object({
 			kb: Type.String({
 				minLength: 1,
@@ -636,6 +698,7 @@ export default function realkbExtension(pi: ExtensionAPI): void {
 				`Import ${inspection.validPdfFiles.length} file(s) into KB ${kb.id} ("${kb.name}")${willConnect ? " and connect it to this session" : ""}?`,
 				filePreview + moreFiles,
 				`Notice: Extracted text will be sent to the configured embedding API (${endpointDisplay} · model: ${modelDisplay}).`,
+				...(cfg.summary.mode === "model" ? [`Document excerpts will also be sent to ${summaryModelLabel(cfg.summary)} for summarization.`] : []),
 			].join("\n");
 
 			const approval = await requestAgentApproval(
@@ -670,6 +733,7 @@ export default function realkbExtension(pi: ExtensionAPI): void {
 				cwd: ctx.cwd,
 				rootDir,
 				config: cfg,
+				summarize: createPiSummarizer(cfg.summary, ctx.modelRegistry),
 				background: runInBg,
 			});
 			refreshStatus(ctx);
@@ -780,10 +844,6 @@ export default function realkbExtension(pi: ExtensionAPI): void {
 		label: "realkb search",
 		description:
 			"Search connected knowledge bases (or a specified subset of connected KBs) using hybrid semantic vector + BM25 keyword retrieval. Returns original-text passages with chunk indices, page numbers, and `[rkb:...]` citations.",
-		promptSnippet: "Hybrid vector + keyword search across connected PDF knowledge bases",
-		promptGuidelines: [
-			"Cite every fact from realkb_search or realkb_read with its bare page citation (e.g. `[rkb:001_c676ea9p7]`). Never write `file://` URLs or Markdown links around `[rkb:...]` yourself; Pi's frontend automatically transforms bare `[rkb:...]` citations into clickable links.",
-		],
 		parameters: Type.Object({
 			query: Type.String({
 				minLength: 1,
@@ -866,7 +926,6 @@ export default function realkbExtension(pi: ExtensionAPI): void {
 		label: "realkb read",
 		description:
 			"Read a passage (by chunk index ± neighbors) or a PDF page / page range from a connected knowledge base. Accepts citation syntax (`[rkb:001_c676ea9p7]`, `001_c676ea9p7`) or colon syntax (`001:c676ea9p7`). Extracted text preserves `[FIG pX-Y]` figure markers without OCR; direct the user to the clickable citation link when visual inspection of figures or scanned pages is needed.",
-		promptSnippet: "Read surrounding chunks or PDF pages for a source in a connected KB",
 		parameters: Type.Object({
 			ref: Type.String({
 				minLength: 5,
@@ -937,7 +996,6 @@ export default function realkbExtension(pi: ExtensionAPI): void {
 		label: "realkb source info",
 		description:
 			"Resolve a specific source reference (`001_c676ea9`, `[rkb:001_c676ea9p7]`, or `001:c676ea9`) and return its metadata, extraction coverage, and stored original file path. Works even if that KB is not currently connected, without connecting the KB or granting search/read access.",
-		promptSnippet: "Resolve a citation or source reference to its original file path and metadata",
 		parameters: Type.Object({
 			ref: Type.String({
 				minLength: 5,
@@ -990,6 +1048,7 @@ export default function realkbExtension(pi: ExtensionAPI): void {
 			return [
 				`realkb configuration (${configFilePath(rootDir)}):`,
 				`  approvalMode: ${c.approvalMode} (session overrides: ${activeOverrides.length > 0 ? activeOverrides.join(", ") : "none"})`,
+				`  summary: ${summaryModelLabel(c.summary)}`,
 				`  embedding.endpoint: ${normalizeEndpoint(c.embedding.endpoint) || "(not set)"}`,
 				`  embedding.model: ${c.embedding.model || "(not set)"}`,
 				`  embedding.apiKey: ${maskSecret(c.embedding.apiKey)}`,
@@ -1012,6 +1071,28 @@ export default function realkbExtension(pi: ExtensionAPI): void {
 				cfg.approvalMode = val as ApprovalMode;
 				saveConfig(cfg, rootDir);
 				ctx.ui.notify(`realkb: saved global approvalMode = "${val}"`, "info");
+				return;
+			}
+			if (key === "summary") {
+				if (val === "off" || val === "unset") {
+					cfg.summary = { mode: val === "off" ? "off" : "unconfigured" };
+				} else {
+					const sep = val.indexOf("/");
+					if (sep <= 0 || sep === val.length - 1) {
+						ctx.ui.notify("Usage: /realkb config summary <off|unset|provider/model>", "warning");
+						return;
+					}
+					const choice = { mode: "model" as const, provider: val.slice(0, sep), model: val.slice(sep + 1) };
+					if (!findSummaryModel(choice, ctx.modelRegistry)) {
+						ctx.ui.notify(`Pi model ${val} is unavailable. Run /realkb config to choose an available model.`, "warning");
+						return;
+					}
+					cfg.summary = choice;
+				}
+				saveConfig(cfg, rootDir);
+				refreshSummaryStatus(ctx);
+				ctx.ui.notify(`realkb: summary model = ${summaryModelLabel(cfg.summary)}` +
+					(cfg.summary.mode === "model" ? "; document excerpts will be sent to this model for summarization." : ""), "info");
 				return;
 			}
 			if (key === "endpoint") {
@@ -1085,7 +1166,7 @@ export default function realkbExtension(pi: ExtensionAPI): void {
 			}
 
 			ctx.ui.notify(
-				"Usage: /realkb config [approval <ask|yolo> | endpoint <url> | model <id> | api-key <$ENV_VAR|key> | dimensions <n> | batch-size <n> | timeout-ms <n> | query-instruction <text> | reset-session-approvals]",
+				"Usage: /realkb config [approval <ask|yolo> | summary <off|unset|provider/model> | endpoint <url> | model <id> | api-key <$ENV_VAR|key> | dimensions <n> | batch-size <n> | timeout-ms <n> | query-instruction <text> | reset-session-approvals]",
 				"info",
 			);
 			return;
@@ -1101,11 +1182,12 @@ export default function realkbExtension(pi: ExtensionAPI): void {
 			rootDir,
 			sessionState,
 			persistSessionState,
+			onConfigChange: () => refreshSummaryStatus(ctx),
 		});
 	};
 
 	pi.registerCommand("realkb", {
-		description: "Manage PDF knowledge bases: manage (TUI), search (TUI), list, create, connect, disconnect, jobs, stop, config, settings, cleanup",
+		description: "Manage PDF knowledge bases: manage, search, summaries, rebuild-vectors, list, create, connect, disconnect, jobs, stop, config, settings, cleanup",
 		getArgumentCompletions: (prefix: string): AutocompleteItem[] | null => {
 			const trimmed = prefix.trimStart();
 			if (!trimmed.includes(" ")) {
@@ -1121,6 +1203,12 @@ export default function realkbExtension(pi: ExtensionAPI): void {
 			const [sub, ...rest] = trimmed.split(/\s+/);
 			const subLower = sub.toLowerCase();
 			const argPrefix = rest.join(" ").toLowerCase();
+			if (subLower === "summaries" || subLower === "rebuild-vectors") {
+				const matches = listKbs(getRootDir())
+					.filter((kb) => kb.id.startsWith(argPrefix) || kb.name.toLowerCase().includes(argPrefix))
+					.map((kb) => ({ value: `${subLower} ${kb.id}`, label: `${kb.id} (${kb.name})` }));
+				return matches.length > 0 ? matches : null;
+			}
 			if (subLower === "connect" || subLower === "disconnect") {
 				const rootDir = getRootDir();
 				const kbs = listKbs(rootDir);
@@ -1390,6 +1478,59 @@ export default function realkbExtension(pi: ExtensionAPI): void {
 				return;
 			}
 
+			if (sub === "summaries" || sub === "rebuild-vectors") {
+				if (!rest) {
+					ctx.ui.notify(`Usage: /realkb ${sub} <kb-id-or-name>`, "warning");
+					return;
+				}
+				const kb = resolveKb(rootDir, rest);
+				if (!kb) {
+					ctx.ui.notify(`Knowledge base "${rest}" was not found.`, "warning");
+					return;
+				}
+				const config = loadConfig(rootDir);
+				const statusKey = sub === "summaries" ? "realkb-summary-progress" : "realkb-rebuild";
+				const progress = (verb: string, signal?: AbortSignal) =>
+					ctx.hasUI ? (completed: number, total: number) => {
+						if (!signal?.aborted) ctx.ui.setStatus(statusKey, `KB ${kb.id} ${verb}: ${completed}/${total}`);
+					} : undefined;
+				try {
+					if (sub === "summaries") {
+						const summarize = createPiSummarizer(config.summary, ctx.modelRegistry);
+						if (!summarize || !findSummaryModel(config.summary, ctx.modelRegistry)) {
+							ctx.ui.notify(config.summary.mode === "off" ? "Summaries are off. Enable them in /realkb config." :
+								"Choose an available summary model in /realkb config first.", "warning");
+							return;
+						}
+						if (ctx.hasUI && !await ctx.ui.confirm(
+							`Generate missing summaries for KB ${kb.id} (${kb.name})?`,
+							`Excerpts from stored text will be sent to ${summaryModelLabel(config.summary)}.`,
+						)) return;
+						const result = await runKbMaintenance(ctx, `Summarizing KB ${kb.id}…`, (signal) =>
+							backfillKbSummaries({ kbIdOrName: kb.id, rootDir, summarize, signal, onProgress: progress("summarizing", signal) }));
+						ctx.ui.notify(result ? `KB ${kb.id}: indexed ${result.summaryCount} missing summaries.` :
+							`KB ${kb.id}: summary backfill cancelled.`, "info");
+						return;
+					}
+					const endpoint = normalizeEndpoint(config.embedding.endpoint);
+					const model = config.embedding.model.trim();
+					if (!endpoint || !model) throw new Error("Set the new embedding endpoint and model in /realkb config first.");
+					if (ctx.hasUI && !await ctx.ui.confirm(
+						`Rebuild vectors for KB ${kb.id} (${kb.name})?`,
+						`Stored text chunks${config.summary.mode === "model" ? " and existing summaries" : ""} will be sent to ${endpoint} (model: ${model}). The old vector index is kept until all new vectors are ready.`,
+					)) return;
+					const result = await runKbMaintenance(ctx, `Rebuilding vectors for KB ${kb.id}…`, (signal) =>
+						rebuildKbVectors({ kbIdOrName: kb.id, rootDir, config, signal, onProgress: progress("embedding", signal) }));
+					ctx.ui.notify(result ? `KB ${kb.id}: rebuilt vectors for ${result.chunkCount} chunks and ${result.summaryCount} summaries.` :
+						`KB ${kb.id}: vector rebuild cancelled.`, "info");
+				} catch (err) {
+					ctx.ui.notify(`realkb ${sub}: ${err instanceof Error ? err.message : String(err)}`, "error");
+				} finally {
+					if (ctx.hasUI) ctx.ui.setStatus(statusKey, undefined);
+				}
+				return;
+			}
+
 			if (sub === "cleanup") {
 				const res = await cleanupUnreferencedObjects(rootDir);
 				ctx.ui.notify(
@@ -1400,7 +1541,7 @@ export default function realkbExtension(pi: ExtensionAPI): void {
 			}
 
 			ctx.ui.notify(
-				"realkb subcommands: manage, search [query], list, status, create <name>, connect [id-or-name], disconnect [id-or-name], jobs, stop [id|all], config, settings, cleanup",
+				"realkb subcommands: manage, search [query], summaries <kb>, rebuild-vectors <kb>, list, status, create <name>, connect [id-or-name], disconnect [id-or-name], jobs, stop [id|all], config, settings, cleanup",
 				"info",
 			);
 		},

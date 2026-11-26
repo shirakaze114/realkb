@@ -25,7 +25,9 @@ import {
 	maskSecret,
 	normalizeEndpoint,
 	type RealkbConfig,
+	type SummaryConfig,
 	saveConfig,
+	summaryModelLabel,
 } from "../../src/config.ts";
 import { Embedder } from "../../src/embedder.ts";
 import type { SessionStateManager } from "../../src/session-state.ts";
@@ -274,8 +276,9 @@ export async function openSettingsOverlay(opts: {
 	rootDir: string;
 	sessionState: SessionStateManager;
 	persistSessionState: () => void;
+	onConfigChange: () => void;
 }): Promise<void> {
-	const { ctx, rootDir, sessionState, persistSessionState } = opts;
+	const { ctx, rootDir, sessionState, persistSessionState, onConfigChange } = opts;
 
 	await ctx.ui.custom<void>(
 		(tui, theme, _kb, done) => {
@@ -289,6 +292,7 @@ export async function openSettingsOverlay(opts: {
 			const save = (next: RealkbConfig): void => {
 				cfg = next;
 				saveConfig(cfg, rootDir);
+				onConfigChange();
 			};
 
 			const makeTextSubmenu = (
@@ -323,6 +327,40 @@ export async function openSettingsOverlay(opts: {
 						"Ask before agent-initiated KB connections or imports (`ask`), or auto-approve without prompts (`yolo`).",
 					currentValue: cfg.approvalMode,
 					values: ["ask", "yolo"],
+				},
+				{
+					id: "summary.model",
+					label: "Summary model",
+					description: "Choose a fixed Pi model to summarize new documents, or turn summaries off. Document excerpts go to the selected provider.",
+					currentValue: summaryModelLabel(cfg.summary),
+					submenu: (_cur, finish) => {
+						const choices: SummaryConfig[] = [
+							{ mode: "off" },
+							...ctx.modelRegistry.getAvailable().map(({ provider, id }) => ({
+								mode: "model" as const, provider, model: id,
+							})).sort((a, b) => summaryModelLabel(a).localeCompare(summaryModelLabel(b))),
+						];
+						return new SettingsList(
+							choices.map((choice, i) => ({
+								id: String(i),
+								label: summaryModelLabel(choice),
+								currentValue: summaryModelLabel(cfg.summary) === summaryModelLabel(choice) ? "✓" : "",
+								values: [""],
+								description: choice.mode === "model"
+									? "Send document excerpts to this model for summarization."
+									: "Do not generate or search summaries. Original passage search still works.",
+							})),
+							maxVisible,
+							settingsTheme,
+							(id) => {
+								cfg.summary = choices[Number(id)];
+								save(cfg);
+								finish(summaryModelLabel(cfg.summary));
+							},
+							() => finish(),
+							{ enableSearch: true },
+						);
+					},
 				},
 				{
 					id: "embedding.endpoint",

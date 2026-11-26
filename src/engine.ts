@@ -2,7 +2,7 @@ import { basename, extname } from "node:path";
 import { existsSync, rmSync, statSync } from "node:fs";
 import { chunkDocumentPages } from "./chunker.ts";
 import { defaultRealkbDir, loadConfig, type RealkbConfig } from "./config.ts";
-import { type ChunkSearchHit, KbSearchIndex, type StoredChunkRow } from "./db.ts";
+import { type ChunkSearchHit, type DocumentSummary, KbSearchIndex, type StoredChunkRow } from "./db.ts";
 import { Embedder, sha256Text } from "./embedder.ts";
 import { withFileLock } from "./lock.ts";
 import { extractPdfPages, extractTextPages } from "./pdf.ts";
@@ -31,6 +31,7 @@ import {
 	type SourceMeta,
 	type SupportedSourceExt,
 } from "./storage.ts";
+import { summaryEmbeddingKey, type SummarizeDocument } from "./summary.ts";
 
 export interface DocumentImportOutcome {
 	inputPath: string;
@@ -47,6 +48,7 @@ export interface DocumentImportOutcome {
 	figureCount?: number;
 	chunkCount?: number;
 	reusedExtraction?: boolean;
+	summaryWarning?: string;
 }
 
 export interface BatchImportResult {
@@ -62,6 +64,7 @@ export type ImportStage =
 	| "extracting"
 	| "chunking"
 	| "embedding"
+	| "summarizing"
 	| "indexing"
 	| "file_done"
 	| "completed";
@@ -224,10 +227,11 @@ async function importSinglePdfLocked(params: {
 	counts: { ready: number; skipped: number; failed: number };
 	embedder: Embedder;
 	index: KbSearchIndex;
+	summarize?: SummarizeDocument;
 	signal?: AbortSignal;
 	onProgress?: (event: ImportProgressEvent) => void;
 }): Promise<DocumentImportOutcome> {
-	const { rootDir, kb, inputPath, fileIndex, totalFiles, counts, embedder, index, signal, onProgress } = params;
+	const { rootDir, kb, inputPath, fileIndex, totalFiles, counts, embedder, index, summarize, signal, onProgress } = params;
 	const filename = basename(inputPath);
 	const fingerprint = embedder.fingerprint;
 	const emit = (
@@ -274,13 +278,8 @@ async function importSinglePdfLocked(params: {
 	const sourceType: SupportedSourceExt = normalizeSourceExt(extname(inputPath)) ?? "pdf";
 	const objectRelPath = `objects/${fullHash}.${sourceType}`;
 
-	// Skip already-successful duplicates in the same KB when embedding fingerprint matches.
-	if (
-		existing &&
-		existing.status === "ready" &&
-		existing.embeddingFingerprint === fingerprint &&
-		index.getChunksForSource(fullHash).length > 0
-	) {
+	// Re-importing a ready source is a no-op; switching providers is a whole-KB rebuild.
+	if (existing?.status === "ready" && index.getChunksForSource(fullHash).length > 0) {
 		return {
 			inputPath,
 			filename: existing.originalFilename || filename,
@@ -497,7 +496,7 @@ async function importSinglePdfLocked(params: {
 
 	const compat = index.checkFingerprintCompatibility(fingerprint);
 	if (!compat.compatible) {
-		const reason = `KB ${kb.id} already contains vectors indexed with "${compat.storedFingerprint}", which is incompatible with the current embedding configuration "${fingerprint}".`;
+		const reason = `KB ${kb.id} already contains vectors indexed with "${compat.storedFingerprint}", which is incompatible with the current embedding configuration "${fingerprint}". Run /realkb rebuild-vectors ${kb.id} before importing.`;
 		saveSourceMeta(rootDir, kb.id, {
 			...extractedMeta,
 			updatedAt: new Date().toISOString(),
@@ -570,7 +569,7 @@ async function importSinglePdfLocked(params: {
 						// Immediately persist to embedding cache so partial progress survives any later error
 						index.putCachedEmbedding(sha256Text(chunks[chunkIdx].text), fingerprint, vec);
 					}
-					const doneChunks = cachedCount + completedCount;
+					const doneChunks = cachedCount + Math.min(completedCount, missingTexts.length);
 					const pct = Math.round((doneChunks / chunks.length) * 100);
 					emit(
 						"embedding",
@@ -611,6 +610,28 @@ async function importSinglePdfLocked(params: {
 		}
 	}
 
+	// Summaries are optional: a failure must not stop passage indexing.
+	let summary: { text: string; vector?: Float32Array } | undefined;
+	let summaryWarning: string | undefined;
+	signal?.throwIfAborted();
+	if (summarize) {
+		emit("summarizing", `[${fileIndex}/${totalFiles}] ${filename}: generating document summary…`);
+		try {
+			const text = (await summarize({ filename, chunks, signal })).trim();
+			signal?.throwIfAborted();
+			if (!text) throw new Error("The summary was empty.");
+			summary = { text };
+			const cached = index.getCachedEmbedding(summaryEmbeddingKey(text), fingerprint);
+			summary.vector = cached?.length === embedder.dimensions ? cached :
+				(await embedder.embedTexts([text], "document", signal))[0];
+		} catch (err) {
+			signal?.throwIfAborted();
+			const reason = err instanceof Error ? err.message : String(err);
+			summaryWarning = summary ? `Summary vector unavailable (keyword index kept): ${reason}` : `Summary skipped: ${reason}`;
+		}
+	}
+	signal?.throwIfAborted();
+
 	// Step 4: Index chunks, FTS, and vectors in search.sqlite
 	emit("indexing", `[${fileIndex}/${totalFiles}] ${filename}: indexing ${chunks.length} chunks…`, {
 		pageCount,
@@ -626,6 +647,7 @@ async function importSinglePdfLocked(params: {
 			chunks,
 			vectors: vectors as Float32Array[],
 			fingerprint,
+			summary,
 		});
 	} catch (err) {
 		const reason = `Database indexing failed: ${err instanceof Error ? err.message : String(err)}`;
@@ -677,6 +699,7 @@ async function importSinglePdfLocked(params: {
 		figureCount,
 		chunkCount: chunks.length,
 		reusedExtraction,
+		summaryWarning,
 	};
 }
 
@@ -692,6 +715,7 @@ export async function importPdfsToKb(params: {
 	rootDir?: string;
 	config?: RealkbConfig;
 	embedder?: Embedder;
+	summarize?: SummarizeDocument;
 	signal?: AbortSignal;
 	onProgress?: (event: ImportProgressEvent) => void;
 }): Promise<BatchImportResult> {
@@ -754,6 +778,7 @@ export async function importPdfsToKb(params: {
 						counts,
 						embedder,
 						index,
+						summarize: config.summary.mode === "model" ? params.summarize : undefined,
 						signal: params.signal,
 						onProgress: params.onProgress,
 					});
@@ -782,7 +807,7 @@ export async function importPdfsToKb(params: {
 						readyCount: counts.ready,
 						skippedCount: counts.skipped,
 						failedCount: counts.failed,
-						message: `[${i + 1}/${totalFiles}] ${outcome.filename}: ${outcomeShort}`,
+						message: `[${i + 1}/${totalFiles}] ${outcome.filename}: ${outcomeShort}${outcome.summaryWarning ? ` — ${outcome.summaryWarning}` : ""}`,
 					});
 				}
 
@@ -814,9 +839,89 @@ export async function importPdfsToKb(params: {
 	);
 }
 
+/** Generate missing keyword-searchable summaries from indexed text, without re-importing. */
+export async function backfillKbSummaries(params: {
+	kbIdOrName: string;
+	rootDir?: string;
+	summarize: SummarizeDocument;
+	signal?: AbortSignal;
+	onProgress?: (completed: number, total: number) => void;
+}): Promise<{ kb: KbMeta; summaryCount: number }> {
+	const rootDir = params.rootDir ?? defaultRealkbDir();
+	return withFileLock(rootDir, "import", async () => {
+		params.signal?.throwIfAborted();
+		const kb = resolveKb(rootDir, params.kbIdOrName);
+		if (!kb) throw new Error(`Knowledge base "${params.kbIdOrName}" was not found.`);
+		const index = new KbSearchIndex(kbIndexDbPath(rootDir, kb.id));
+		try {
+			const missing = index.listIndexedDocuments().filter((doc) => !doc.text);
+			const summaries: DocumentSummary[] = [];
+			params.onProgress?.(0, missing.length);
+			for (const doc of missing) {
+				params.signal?.throwIfAborted();
+				const chunks = index.getChunksForSource(doc.fullHash);
+				const text = (await params.summarize({ filename: doc.filename, chunks, signal: params.signal })).trim();
+				if (!text) throw new Error(`No summary returned for "${doc.filename}".`);
+				summaries.push({ ...doc, text });
+				params.onProgress?.(summaries.length, missing.length);
+			}
+			params.signal?.throwIfAborted();
+			index.backfillSummaries(summaries);
+			return { kb, summaryCount: summaries.length };
+		} finally {
+			index.close();
+		}
+	}, { ttlMs: 300_000, waitMs: 120_000 });
+}
+
+/** Re-embed stored chunks and summaries with the current service; never read or re-import source files. */
+export async function rebuildKbVectors(params: {
+	kbIdOrName: string;
+	rootDir?: string;
+	config?: RealkbConfig;
+	embedder?: Embedder;
+	signal?: AbortSignal;
+	onProgress?: (completed: number, total: number) => void;
+}): Promise<{ kb: KbMeta; chunkCount: number; summaryCount: number }> {
+	const rootDir = params.rootDir ?? defaultRealkbDir();
+	const config = params.config ?? loadConfig(rootDir);
+	const embedder = params.embedder ?? new Embedder(config);
+	if (!embedder.configured) throw new Error("Set the new embedding endpoint and model in /realkb config first.");
+	return withFileLock(rootDir, "import", async () => {
+		const kb = resolveKb(rootDir, params.kbIdOrName);
+		if (!kb) throw new Error(`Knowledge base "${params.kbIdOrName}" was not found.`);
+		params.signal?.throwIfAborted();
+		const index = new KbSearchIndex(kbIndexDbPath(rootDir, kb.id));
+		try {
+			const chunkCount = index.chunkCount();
+			if (!chunkCount) return { kb, chunkCount: 0, summaryCount: 0 };
+			const summaries = config.summary.mode === "model"
+				? index.listIndexedDocuments().filter((doc) => doc.text.length > 0)
+				: [];
+			// Deduplicate identical inputs, but bypass the existing cache even on a same-model repair.
+			const inputs = new Map(index.listUniqueChunkTexts().map(({ textHash, text }) => [textHash, text]));
+			for (const summary of summaries) inputs.set(summaryEmbeddingKey(summary.text), summary.text);
+			const keys = [...inputs.keys()];
+			params.onProgress?.(0, keys.length);
+			const vectors = await embedder.embedTexts([...inputs.values()], "document", params.signal,
+				(_batch, _start, completed) => params.onProgress?.(completed, keys.length));
+			params.signal?.throwIfAborted();
+			index.replaceVectors({
+				fingerprint: embedder.fingerprint,
+				dimensions: embedder.dimensions,
+				vectors: new Map(keys.map((key, i) => [key, vectors[i]])),
+				summaries,
+			});
+			return { kb, chunkCount, summaryCount: summaries.length };
+		} finally {
+			index.close();
+		}
+	}, { ttlMs: 300_000, waitMs: 120_000 });
+}
+
 /**
  * Search across session-connected KBs (or an explicit subset of connected KBs)
- * using hybrid vector (`sqlite-vec`) + keyword (`FTS5`) retrieval.
+ * using summary routing and hybrid vector (`sqlite-vec`) + keyword (`FTS5`) retrieval.
  * Falls back to keyword search with explicit disclosure if query embedding fails.
  */
 export async function searchConnectedKbs(params: {
@@ -929,15 +1034,16 @@ export async function searchConnectedKbs(params: {
 			let kbQueryVec = queryVec;
 			if (!compat.compatible) {
 				warnings.push(
-					`KB ${kb.id} ("${kb.name}") was indexed with a different embedding model/config (${compat.storedFingerprint}); using keyword search only for this KB.`,
+					`KB ${kb.id} ("${kb.name}") was indexed with a different embedding model/config (${compat.storedFingerprint}); using keyword search only for this KB. Run /realkb rebuild-vectors ${kb.id} to switch its index.`,
 				);
 				kbQueryVec = undefined;
 			}
-			const kbHits = idx.hybridSearch({
+			const kbHits = idx.searchPassages({
 				queryText: query,
 				queryVec: kbQueryVec,
 				fingerprint: kbQueryVec ? fingerprint : undefined,
 				limit: limit * 2,
+				useSummaries: config.summary.mode === "model",
 			});
 			for (const h of kbHits) {
 				rawHits.push({ kb, hit: h });

@@ -3,7 +3,7 @@
 ## Confirmed requirements
 
 - Build a Pi plugin.
-- Build a Pi plugin (extension-only; no separate bundled skill). Guide agent behavior directly through tool descriptions, `promptGuidelines`, and the `before_agent_start` system prompt section, while tool implementations enforce access and approval rules.
+- Build a Pi plugin (extension-only; no separate bundled skill). Keep `before_agent_start` (`sections.realkb`) completely static pointing to `docs/agent.md` for prompt caching, register `realkb_*` tools with `defaultActive: false`, and auto-activate them when `read` loads `docs/agent.md`, while tool implementations enforce access and approval rules.
 - V1 accepts PDFs and builds persistent knowledge bases that the agent can search and read.
 - Support multiple knowledge bases, each containing its own sources (imported documents).
 - A Pi session can connect to zero, one, or multiple KBs. The agent may access only the KBs connected to that session; no connected KBs means no KB access.
@@ -108,11 +108,11 @@
 - `realkb_source_info`: resolve an explicit source reference (`001_c676ea9`, `[rkb:001_c676ea9]`, or `001:c676ea9`) and return its original PDF path and source metadata. Resolving a specified source reference is permitted even if that KB is not currently connected, and does not connect the KB or grant `realkb_search`/`realkb_read` access.
 - Tool references and citations identify the same KB/source/page; for example, `001_0123abcp6` and `001:0123abcp6` correspond to `[rkb:001_0123abcp6]`.
 - Embed chunks of original extracted text during import. Embed the query during search and compare it with stored chunk vectors; do not re-embed documents on every query.
-- Do not generate or embed document summaries in V1, or use summaries to filter which documents can be searched.
+- When a summary model is configured, send a bounded sample of representative chunks to that Pi model on import. Store one summary per source in a separate FTS index and cache its vector by summary text and embedding fingerprint. If the summary model fails, still index the passages and report the skipped summary. Generate missing summaries from indexed text with `/realkb summaries <kb>`.
 - Use SQLite with `sqlite-vec`, with one `index/search.sqlite` database per KB holding chunks, vectors, and source/page associations. Store vectors as binary numeric data rather than large JSON files.
 - Search the connected KB databases and merge their best results. Search data remains per-KB even when original PDF storage is shared.
 - Before committing implementation to this backend, verify SQLite/`sqlite-vec` loads in Pi's actual runtime and test representative library sizes. Do not promise unbounded search performance.
-- Detect incompatible embedding model/configuration changes rather than silently mixing old document vectors with incompatible query vectors. V1 still uses only one global model; multi-model routing is not required.
+- Detect incompatible embedding model/configuration changes rather than silently mixing old document vectors with incompatible query vectors. Use `/realkb rebuild-vectors <kb>` to regenerate vectors from stored chunks and existing summaries (if enabled) with the current embedding service. Rebuilding vectors never calls the summary model. Publish the new fingerprint and vectors in one transaction after all requests succeed; do not re-extract source files or rewrite passage text, FTS, or page mappings. The embedding configuration is still global.
 
 ## Approved search approach — realctx as an implementation reference
 
@@ -155,7 +155,7 @@ Search text
 ```
 
 - Document embeddings are prepared at import, not recalculated for every query. The query is embedded at search time, with compatible cached embeddings reused where available.
-- Do not generate summaries before retrieval in V1, or use document summaries to exclude sources from search.
+- When summaries are enabled, search them first by keyword and, if available, vector similarity. Search original passages in highly ranked sources and merge those candidates with the unrestricted hybrid passage results. Summary matches influence ranking but never restrict which sources can be found. Only original passages are returned as evidence.
 
 ## Approved on-disk layout
 
@@ -200,7 +200,6 @@ Search text
 - Zotero-connect.
 - Knowledge-connect (meaning and scope to be clarified).
 - Per-KB embedding-model selection and multi-model retrieval.
-- Document-summary generation/embedding and summary-first retrieval.
 
 ## User context
 
@@ -243,7 +242,7 @@ Chunking uses a deterministic, structure- and sentence-aware pipeline without ex
 
 - Keep V1 configuration small: OpenAI-compatible embedding-service connection details (`embedding`: `endpoint`, `apiKey`, `model`, `dimensions`, `queryInstruction`, `timeoutMs`, `batchSize`) plus `approvalMode` (`"ask"` by default, optional `"yolo"`).
 - Keep `~/.pi/agent/realkb/config.json` with mode `0600`; never print or log secret API keys.
-- Reuse Pi's active conversational model for answering; no separate chat/summarization model setup is needed for V1.
+- Reuse Pi's active conversational model for answering. Summary generation is a separate global setting (`summary`): `unconfigured` shows a red footer warning, `off` disables summary generation and routing, and `model` persists the selected Pi `provider` and `model` independently of the active chat model or embedding settings. No model is selected automatically.
 - Keep chunk sizes, overlap, ranking parameters, database details, retries, and cross-session file locking as sensible implementation defaults rather than required user decisions.
 - Configuration and storage share the agreed default directory `~/.pi/agent/realkb/`; connected KBs and session approval overrides are stored in Pi's session persistence, and durable counter state (`lastKbId`) lives in `~/.pi/agent/realkb/state.json`.
 
@@ -256,4 +255,4 @@ Chunking uses a deterministic, structure- and sentence-aware pipeline without ex
 
 ## Handoff
 
-All core V1 product and design decisions are confirmed in this document. `realkb` ships as a Pi extension (`realkb_*` tools, `/realkb` commands, `before_agent_start` system prompt section, and `promptGuidelines`) backed by the storage/extraction/chunking/search engine under `~/.pi/agent/realkb/`, without a separate Pi skill.
+All core V1 product and design decisions are confirmed in this document. `realkb` ships as a Pi extension (`realkb_*` tools, `/realkb` commands, static `before_agent_start` guide pointer to `docs/agent.md`, and `read`-triggered tool activation) backed by the storage/extraction/chunking/search engine under `~/.pi/agent/realkb/`, without a separate Pi skill.

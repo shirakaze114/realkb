@@ -2,6 +2,12 @@
 
 All notable changes to `realkb` will be documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Summary-first search**: Choose a fixed model from Pi in `/realkb config` or turn summaries off. The footer warns when no usable summary model is configured. When enabled, imports index model-generated summaries alongside passages, and `/realkb summaries <kb>` backfills missing summaries. Results still cite original text.
+- **Vector rebuild**: `/realkb rebuild-vectors <kb>` regenerates vectors for stored chunks and available summaries with the configured embedding service, atomically replacing the index without calling the old service, regenerating summaries, or re-importing source files.
+
 ## [0.2.2] - 2026-11-15
 
 ### Added
@@ -14,7 +20,7 @@ All notable changes to `realkb` will be documented in this file.
 - **Status bar indicator**: Hide `·📚 0` when 0 knowledge bases are connected in the current session (only show `·📚 <count>` when 1+ KBs are connected, or `·📚 <spinner> <job>` while an import job is running).
 
 ### Changed
-- **Extension-only packaging**: Removed the bundled `skills/realkb/SKILL.md` and `resources_discover` skill registration so `realkb` acts purely as a Pi extension (via tool definitions, `promptGuidelines`, and `before_agent_start`), matching `realctx`.
+- **Extension-only packaging & cache-safe lazy tool loading**: Removed the bundled `skills/realkb/SKILL.md` and `resources_discover` skill registration; replaced the dynamic `sections.realkb` connected-KB list and always-active `realkb_*` schemas with a static 2-line `before_agent_start` pointer to `docs/agent.md` (`defaultActive: false` tools auto-activate when `read` loads `docs/agent.md`, avoiding system-prompt diffs and preserving prompt caching across turns and KB connections).
 
 ## [0.2.1] - 2026-11-06
 

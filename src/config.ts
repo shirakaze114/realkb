@@ -21,13 +21,25 @@ export interface EmbeddingConfig {
 	batchSize: number;
 }
 
+export type SummaryConfig =
+	| { mode: "unconfigured" }
+	| { mode: "off" }
+	| { mode: "model"; provider: string; model: string };
+
+export function summaryModelLabel(config: SummaryConfig): string {
+	if (config.mode === "model") return `${config.provider}/${config.model}`;
+	return config.mode === "off" ? "Off" : "(not configured)";
+}
+
 export interface RealkbConfig {
 	approvalMode: ApprovalMode;
 	embedding: EmbeddingConfig;
+	summary: SummaryConfig;
 }
 
 export const DEFAULT_CONFIG: RealkbConfig = {
 	approvalMode: "ask",
+	summary: { mode: "unconfigured" },
 	embedding: {
 		endpoint: "",
 		apiKey: "",
@@ -62,6 +74,14 @@ export function normalizeConfig(raw: unknown): RealkbConfig {
 	const obj = raw as Record<string, unknown>;
 	if (obj.approvalMode === "yolo" || obj.approvalMode === "ask") {
 		out.approvalMode = obj.approvalMode;
+	}
+	if (obj.summary && typeof obj.summary === "object") {
+		const s = obj.summary as Record<string, unknown>;
+		if (s.mode === "off") out.summary = { mode: "off" };
+		if (s.mode === "model" && typeof s.provider === "string" && s.provider.trim() &&
+			typeof s.model === "string" && s.model.trim()) {
+			out.summary = { mode: "model", provider: s.provider.trim(), model: s.model.trim() };
+		}
 	}
 	if (obj.embedding && typeof obj.embedding === "object") {
 		const emb = obj.embedding as Record<string, unknown>;
@@ -117,6 +137,7 @@ export function saveConfig(config: RealkbConfig, rootDir = defaultRealkbDir()): 
 		...existing,
 		approvalMode: normalized.approvalMode,
 		embedding: normalized.embedding,
+		summary: normalized.summary,
 	};
 	const tmp = `${file}.tmp-${process.pid}-${Math.random().toString(36).slice(2)}`;
 	writeFileSync(tmp, `${JSON.stringify(merged, null, 2)}\n`, { mode: 0o600 });

@@ -20,7 +20,7 @@ import {
 	type TuiMouseEvent,
 	type TuiMouseEventResult,
 } from "@earendil-works/pi-tui";
-import { loadConfig } from "../../src/config.ts";
+import { loadConfig, summaryModelLabel } from "../../src/config.ts";
 import {
 	removeSourceFromKb,
 	searchConnectedKbs,
@@ -51,6 +51,7 @@ import {
 	type SourceMeta,
 } from "../../src/storage.ts";
 import { SourceContentViewer } from "./source-viewer.ts";
+import { createPiSummarizer } from "./summarizer.ts";
 
 export interface OverlayKeys {
 	matches(data: string, keybinding: Keybinding): boolean;
@@ -610,6 +611,7 @@ export class RealkbManageOverlay implements Component, Focusable {
 			cwd: this.ctx.cwd,
 			rootDir: this.rootDir,
 			config: cfg,
+			summarize: createPiSummarizer(cfg.summary, this.ctx.modelRegistry),
 			background: true,
 		});
 		this.onRefreshStatus();
@@ -896,9 +898,10 @@ export class RealkbManageOverlay implements Component, Focusable {
 		if (data === "i" && kb) {
 			const cfg = loadConfig(this.rootDir);
 			const endpoint = cfg.embedding.endpoint.trim() || "(unconfigured endpoint)";
+			const summaryNotice = cfg.summary.mode === "model" ? ` · summary: ${summaryModelLabel(cfg.summary)}` : "";
 			this.openInputPrompt(
 				"import-path",
-				`Import path → KB ${kb.id} (sends text to ${endpoint}):`,
+				`Import path → KB ${kb.id} (sends text to ${endpoint}${summaryNotice}):`,
 				"",
 				kb.id,
 			);

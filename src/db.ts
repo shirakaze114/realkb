@@ -4,8 +4,9 @@ import { dirname } from "node:path";
 import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
 import { type ChunkSpan, type DocumentChunk, pagesForChunkSpan } from "./chunker.ts";
 import { sha256Text } from "./embedder.ts";
+import { summaryEmbeddingKey } from "./summary.ts";
 
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 
 const CJK_RUN_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\u3005\u30fc]+/gu;
 const HAS_CJK_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
@@ -141,6 +142,17 @@ export interface ChunkSearchHit {
 	ftsScore?: number;
 	/** Exact 1-based page numbers supporting the hit within this chunk. */
 	evidencePages: number[];
+}
+
+export interface DocumentSummary {
+	fullHash: string;
+	filename: string;
+	text: string;
+}
+
+export interface SummarySearchHit {
+	fullHash: string;
+	score: number;
 }
 
 type SqlRow = Record<string, SQLInputValue>;
@@ -371,7 +383,18 @@ export class KbSearchIndex {
 					content,
 					tokenize = 'unicode61 remove_diacritics 2'
 				);
-				PRAGMA user_version = 1;
+				CREATE TABLE IF NOT EXISTS document_summaries (
+					rid INTEGER PRIMARY KEY,
+					full_hash TEXT NOT NULL UNIQUE,
+					text TEXT NOT NULL,
+					text_hash TEXT NOT NULL
+				);
+				CREATE VIRTUAL TABLE IF NOT EXISTS summaries_fts USING fts5(
+					filename,
+					content,
+					tokenize = 'unicode61 remove_diacritics 2'
+				);
+				PRAGMA user_version = 2;
 			`);
 		});
 	}
@@ -420,8 +443,12 @@ export class KbSearchIndex {
 		};
 	}
 
-	private ensureVecTableLocked(dim: number, fingerprint: string): void {
-		if (!this.vecAvailable) return;
+	private ensureVecTableLocked(dim: number, fingerprint: string, recreate = false): void {
+		if (!this.vecAvailable) {
+			this.db.exec("DELETE FROM meta WHERE key = 'vec_dim'");
+			this.setMeta("embed_fingerprint", fingerprint);
+			return;
+		}
 		const curDim = this.vecDim();
 		const curFp = this.indexedFingerprint();
 		const tableExists = Boolean(
@@ -429,7 +456,7 @@ export class KbSearchIndex {
 				.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'chunks_vec'")
 				.get(),
 		);
-		if (curDim === dim && curFp === fingerprint && tableExists) return;
+		if (!recreate && curDim === dim && curFp === fingerprint && tableExists) return;
 		const safeDim = Math.max(1, Math.min(65536, Math.trunc(dim)));
 		const createVecSql = [
 			"CREATE VIRTUAL TABLE chunks_vec USING vec0(rid INTEGER PRIMARY KEY, embedding float[",
@@ -438,10 +465,80 @@ export class KbSearchIndex {
 		].join("");
 		this.db.exec("DROP TABLE IF EXISTS chunks_vec");
 		this.db.exec(createVecSql);
-		this.db.exec("UPDATE chunks SET vec_fingerprint = NULL");
+		this.stmtCache.clear();
 		this.setMeta("vec_dim", String(dim));
 		this.setMeta("embed_fingerprint", fingerprint);
-		this.stmtCache.clear();
+		// Recover a missing/stale native index from the cache (e.g. after running without sqlite-vec).
+		if (!recreate) this.populateVecTableLocked(dim, fingerprint);
+	}
+
+	private populateVecTableLocked(dim: number, fingerprint: string): void {
+		this.stmt(
+			`INSERT INTO chunks_vec(rid, embedding)
+			 SELECT c.rid, e.vec FROM chunks c
+			 JOIN embeddings e ON e.text_hash = c.text_hash AND e.fingerprint = c.vec_fingerprint
+			 WHERE c.vec_fingerprint = ? AND e.dim = ?`,
+		).run(fingerprint, dim);
+	}
+
+	listIndexedDocuments(): DocumentSummary[] {
+		return this.stmt(
+			`SELECT c.full_hash AS fullHash, min(c.filename) AS filename, coalesce(s.text, '') AS text
+			 FROM chunks c LEFT JOIN document_summaries s ON s.full_hash = c.full_hash
+			 GROUP BY c.full_hash`,
+		).all() as unknown as DocumentSummary[];
+	}
+
+	listUniqueChunkTexts(): Array<{ textHash: string; text: string }> {
+		return this.stmt(
+			"SELECT text_hash AS textHash, min(text) AS text FROM chunks GROUP BY text_hash",
+		).all() as Array<{ textHash: string; text: string }>;
+	}
+
+	private putSummaryLocked(summary: DocumentSummary): void {
+		const { fullHash, filename, text } = summary;
+		if (!text) return;
+		const { rid } = this.stmt(
+			`INSERT INTO document_summaries(full_hash, text, text_hash) VALUES (?, ?, ?)
+			 ON CONFLICT(full_hash) DO UPDATE SET text = excluded.text, text_hash = excluded.text_hash
+			 RETURNING rid`,
+		).get(fullHash, text, summaryEmbeddingKey(text)) as { rid: number };
+		this.stmt("DELETE FROM summaries_fts WHERE rowid = ?").run(rid);
+		this.stmt("INSERT INTO summaries_fts(rowid, filename, content) VALUES (?, ?, ?)").run(
+			rid, buildFtsIndexTokens(filename), buildFtsIndexTokens(text),
+		);
+	}
+
+	backfillSummaries(summaries: DocumentSummary[]): void {
+		if (!summaries.length) return;
+		this.tx(() => {
+			for (const summary of summaries) this.putSummaryLocked(summary);
+		});
+	}
+
+	/** Publish a complete rebuild together; no chunk, page, or FTS data is rewritten. */
+	replaceVectors(params: {
+		fingerprint: string;
+		dimensions: number;
+		vectors: ReadonlyMap<string, Float32Array>;
+		summaries: DocumentSummary[];
+	}): void {
+		const { fingerprint, dimensions, vectors, summaries } = params;
+		this.tx(() => {
+			const rows = this.stmt("SELECT DISTINCT text_hash FROM chunks").all() as Array<{ text_hash: string }>;
+			if ([...rows.map((row) => row.text_hash), ...summaries.map((s) => summaryEmbeddingKey(s.text))]
+				.some((key) => vectors.get(key)?.length !== dimensions)) {
+				throw new Error("Cannot rebuild an index with missing or incompatible vectors.");
+			}
+			// Also discard previously cached queries for this embedding space.
+			this.stmt("DELETE FROM embeddings WHERE fingerprint = ? OR fingerprint = ?")
+				.run(fingerprint, this.indexedFingerprint() ?? fingerprint);
+			for (const [key, vector] of vectors) this.putCachedEmbedding(key, fingerprint, vector);
+			for (const summary of summaries) this.putSummaryLocked(summary);
+			this.ensureVecTableLocked(dimensions, fingerprint, true);
+			this.stmt("UPDATE chunks SET vec_fingerprint = ?").run(fingerprint);
+			if (this.vecAvailable) this.populateVecTableLocked(dimensions, fingerprint);
+		});
 	}
 
 	getCachedEmbedding(textHash: string, fingerprint: string): Float32Array | undefined {
@@ -470,8 +567,9 @@ export class KbSearchIndex {
 		chunks: DocumentChunk[];
 		vectors: Float32Array[];
 		fingerprint: string;
+		summary?: { text: string; vector?: Float32Array };
 	}): void {
-		const { fullHash, shortHash, filename, chunks, vectors, fingerprint } = params;
+		const { fullHash, shortHash, filename, chunks, vectors, fingerprint, summary } = params;
 		if (chunks.length !== vectors.length) {
 			throw new Error(`Chunk/vector count mismatch (${chunks.length} chunks vs ${vectors.length} vectors)`);
 		}
@@ -539,6 +637,10 @@ export class KbSearchIndex {
 					);
 				}
 			}
+			if (summary?.text) {
+				this.putSummaryLocked({ fullHash, filename, text: summary.text });
+				if (summary.vector) this.putCachedEmbedding(summaryEmbeddingKey(summary.text), fingerprint, summary.vector);
+			}
 		});
 	}
 
@@ -554,6 +656,8 @@ export class KbSearchIndex {
 			}
 		}
 		this.stmt("DELETE FROM chunks WHERE full_hash = ?").run(fullHash);
+		this.stmt("DELETE FROM summaries_fts WHERE rowid = (SELECT rid FROM document_summaries WHERE full_hash = ?)").run(fullHash);
+		this.stmt("DELETE FROM document_summaries WHERE full_hash = ?").run(fullHash);
 		return oldRows.length;
 	}
 
@@ -585,18 +689,51 @@ export class KbSearchIndex {
 		return rows.map(rowToStoredChunk);
 	}
 
+	/** Rank documents by summary text and (when available) summary vectors. */
+	searchSummaries(params: {
+		queryText: string;
+		queryVec?: Float32Array;
+		fingerprint?: string;
+		limit: number;
+	}): SummarySearchHit[] {
+		const { queryText, queryVec, fingerprint, limit } = params;
+		const scores = new Map<string, number>();
+		const match = buildFtsMatchQuery(queryText);
+		if (match) {
+			const rows = this.stmt(
+				`SELECT s.full_hash AS fullHash FROM summaries_fts f
+				 JOIN document_summaries s ON s.rid = f.rowid
+				 WHERE summaries_fts MATCH ? ORDER BY bm25(summaries_fts, 1.5, 1.0), f.rowid LIMIT ?`,
+			).all(match, limit) as Array<{ fullHash: string }>;
+			for (const [i, row] of rows.entries()) scores.set(row.fullHash, 1 / (1 + i * 0.15));
+		}
+		if (queryVec && fingerprint && this.indexedFingerprint() === fingerprint) {
+			const rows = this.stmt(
+				`SELECT s.full_hash AS fullHash, e.vec FROM document_summaries s
+				 JOIN embeddings e ON e.text_hash = s.text_hash AND e.fingerprint = ? AND e.dim = ?`,
+			).iterate(fingerprint, queryVec.length) as Iterable<{ fullHash: string; vec: Uint8Array }>;
+			for (const { fullHash, vec } of rows) {
+				const cosine = cosineSimilarity(queryVec, fromF32Bytes(vec));
+				if (cosine > 0.25) scores.set(fullHash, (scores.get(fullHash) ?? 0) + cosine);
+			}
+		}
+		return Array.from(scores, ([fullHash, score]) => ({ fullHash, score }))
+			.sort((a, b) => b.score - a.score || a.fullHash.localeCompare(b.fullHash)).slice(0, limit);
+	}
+
 	/** Full-text BM25 keyword search over `chunks_fts`. */
-	ftsSearch(queryText: string, limit: number): Array<{ rid: number; score: number }> {
+	ftsSearch(queryText: string, limit: number, sourceHashes?: string[]): Array<{ rid: number; score: number }> {
 		const matchExpr = buildFtsMatchQuery(queryText);
 		if (!matchExpr) return [];
 		try {
+			const filter = sourceHashes ? "AND f.rowid IN (SELECT rid FROM chunks WHERE full_hash IN (SELECT value FROM json_each(?)))" : "";
 			const rows = this.stmt(
 				`SELECT f.rowid AS rid, bm25(chunks_fts, 1.5, 1.0) AS score
 				 FROM chunks_fts f
-				 WHERE chunks_fts MATCH ?
-				 ORDER BY score ASC
+				 WHERE chunks_fts MATCH ? ${filter}
+				 ORDER BY score ASC, f.rowid
 				 LIMIT ?`,
-			).all(matchExpr, Math.max(1, limit)) as Array<{ rid: number; score: number }>;
+			).all(matchExpr, ...(sourceHashes ? [JSON.stringify(sourceHashes)] : []), Math.max(1, limit)) as Array<{ rid: number; score: number }>;
 			return rows.map((r) => ({ rid: Number(r.rid), score: Math.max(0.0001, -Number(r.score)) }));
 		} catch {
 			return [];
@@ -608,14 +745,12 @@ export class KbSearchIndex {
 		queryVec: Float32Array,
 		fingerprint: string,
 		limit: number,
+		sourceHashes?: string[],
 	): Array<{ rid: number; score: number }> {
 		const k = Math.max(1, Math.min(1024, Math.floor(limit)));
-		if (this.vecAvailable) {
-			const dim = this.vecDim();
-			const storedFp = this.indexedFingerprint();
-			if (!dim || dim !== queryVec.length || (storedFp && storedFp !== fingerprint)) {
-				return [];
-			}
+		const storedFp = this.indexedFingerprint();
+		if (storedFp && storedFp !== fingerprint) return [];
+		if (this.vecAvailable && !sourceHashes && this.vecDim() === queryVec.length) {
 			try {
 				const rows = this.stmt(
 					"SELECT rid, distance FROM chunks_vec WHERE embedding MATCH ? AND k = ?",
@@ -628,11 +763,13 @@ export class KbSearchIndex {
 			}
 		}
 
+		const filter = sourceHashes ? "AND c.full_hash IN (SELECT value FROM json_each(?))" : "";
 		const rows = this.stmt(
 			`SELECT c.rid AS rid, e.vec AS vec
 			 FROM chunks c
-			 JOIN embeddings e ON e.text_hash = c.text_hash AND e.fingerprint = ?`,
-		).all(fingerprint) as Array<{ rid: number; vec: Uint8Array }>;
+			 JOIN embeddings e ON e.text_hash = c.text_hash AND e.fingerprint = c.vec_fingerprint
+			 WHERE c.vec_fingerprint = ? AND e.dim = ? ${filter}`,
+		).all(fingerprint, queryVec.length, ...(sourceHashes ? [JSON.stringify(sourceHashes)] : [])) as Array<{ rid: number; vec: Uint8Array }>;
 
 		return rows
 			.map((r) => ({ rid: Number(r.rid), score: cosineSimilarity(queryVec, fromF32Bytes(r.vec)) }))
@@ -644,20 +781,21 @@ export class KbSearchIndex {
 	 * Hybrid retrieval combining vector similarity (`sqlite-vec`) and keyword BM25 (`FTS5`)
 	 * using Reciprocal Rank Fusion (RRF) + cosine bonus.
 	 */
-	hybridSearch(params: {
+	private hybridSearch(params: {
 		queryText: string;
 		queryVec?: Float32Array;
 		fingerprint?: string;
 		limit?: number;
+		sourceHashes?: string[];
 	}): ChunkSearchHit[] {
 		const limit = Math.max(1, params.limit ?? 8);
 		const candidatePool = Math.max(24, limit * 4);
 
 		const vecHits =
 			params.queryVec && params.fingerprint
-				? this.vecSearch(params.queryVec, params.fingerprint, candidatePool)
+				? this.vecSearch(params.queryVec, params.fingerprint, candidatePool, params.sourceHashes)
 				: [];
-		const ftsHits = this.ftsSearch(params.queryText, candidatePool);
+		const ftsHits = this.ftsSearch(params.queryText, candidatePool, params.sourceHashes);
 
 		if (vecHits.length === 0 && ftsHits.length === 0) return [];
 
@@ -714,5 +852,24 @@ export class KbSearchIndex {
 		}
 
 		return results.slice(0, limit);
+	}
+
+	/** Route through matching summaries first, but keep a global passage search for detail queries. */
+	searchPassages(params: { queryText: string; queryVec?: Float32Array; fingerprint?: string; limit: number; useSummaries: boolean }): ChunkSearchHit[] {
+		if (!params.useSummaries) return this.hybridSearch(params);
+		const summaries = this.searchSummaries({ ...params, limit: Math.min(params.limit, 8) });
+		const scores = new Map(summaries.map(({ fullHash, score }) => [fullHash, Math.min(score, 1) * 0.008]));
+		const routed = summaries.length
+			? this.hybridSearch({ ...params, sourceHashes: summaries.map((hit) => hit.fullHash) })
+			: [];
+		const hits = new Map(this.hybridSearch(params).map((hit) => [hit.chunk.rid, hit]));
+		for (const hit of routed) {
+			// A high rank within a small subset isn't as strong as the same rank across the KB.
+			if (!hits.has(hit.chunk.rid)) hits.set(hit.chunk.rid, { ...hit, score: hit.score * 0.85 });
+		}
+		return [...hits.values()]
+			.map((hit) => ({ ...hit, score: hit.score + (scores.get(hit.chunk.fullHash) ?? 0) }))
+			.sort((a, b) => b.score - a.score || a.chunk.rid - b.chunk.rid)
+			.slice(0, params.limit);
 	}
 }

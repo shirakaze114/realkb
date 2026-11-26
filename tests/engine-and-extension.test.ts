@@ -1,17 +1,22 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import realkbExtension from "../extensions/realkb/index.ts";
-import { loadConfig, saveConfig } from "../src/config.ts";
-import { getSourceInfo, importPdfsToKb, readFromKb, searchConnectedKbs } from "../src/engine.ts";
-import { createKb, loadSourceMeta, loadSourcePages } from "../src/storage.ts";
+import { embeddingFingerprint, loadConfig, saveConfig, type SummaryConfig } from "../src/config.ts";
+import { KbSearchIndex } from "../src/db.ts";
+import { sha256Text } from "../src/embedder.ts";
+import { backfillKbSummaries, getSourceInfo, importPdfsToKb, readFromKb, rebuildKbVectors, removeSourceFromKb, searchConnectedKbs } from "../src/engine.ts";
+import { createKb, kbIndexDbPath, loadSourceMeta, loadSourcePages, objectPdfPath } from "../src/storage.ts";
+import { sampleSummaryInput, summaryEmbeddingKey, type SummarizeDocument } from "../src/summary.ts";
 import { buildTestPdf } from "./helpers/pdf-builder.ts";
+
+const TEST_SUMMARY_MODEL = { mode: "model", provider: "example", model: "test-chat" } satisfies SummaryConfig;
 
 function deterministicVector(text: string, dim: number): Float32Array {
 	const out = new Float32Array(dim);
@@ -45,6 +50,19 @@ function float32ToBase64(vec: Float32Array): string {
 	return buf.toString("base64");
 }
 
+it("keeps the abstract contiguous within a bounded, document-wide sample", () => {
+	const chunks = Array.from({ length: 90 }, (_, i) => ({ text: `section ${i}\n${"Body text. ".repeat(300)}` }));
+	const abstract = `Abstract\n\n${"Background and method. ".repeat(130)}Final observation from the abstract.`;
+	chunks[4] = { text: `${"Title page text. ".repeat(70)}\n\n${abstract}` };
+	const excerpts = sampleSummaryInput(chunks, 16_000);
+	assert.ok(excerpts.startsWith(abstract));
+	assert.match(excerpts, /section 89/);
+	assert.ok(excerpts.length <= 16_000);
+
+	assert.equal(sampleSummaryInput([{ text: "First paragraph" }, { text: "Last paragraph" }], 100), "First paragraph\n\nLast paragraph");
+	assert.equal(sampleSummaryInput([{ text: "First paragraph" }], 1), "F");
+});
+
 describe("import pipeline, hybrid search, read, source_info, and Pi extension", () => {
 	let tempRoot: string;
 	let pdfDir: string;
@@ -52,6 +70,9 @@ describe("import pipeline, hybrid search, read, source_info, and Pi extension", 
 	let baseUrl: string;
 	let serverFailMode: "none" | "http500" | "inputTooLongAbove250Chars" = "none";
 	let embedCallCount = 0;
+	let embeddingRequests: string[];
+	let disableOldEndpoint: boolean;
+	let failAtCall: number;
 	const DIMS = 64;
 
 	beforeEach(async () => {
@@ -60,9 +81,12 @@ describe("import pipeline, hybrid search, read, source_info, and Pi extension", 
 		process.env.REALKB_DIR = tempRoot;
 		serverFailMode = "none";
 		embedCallCount = 0;
+		embeddingRequests = [];
+		disableOldEndpoint = false;
+		failAtCall = Infinity;
 
 		server = createServer(async (req, res) => {
-			if (req.method !== "POST" || req.url !== "/v1/embeddings") {
+			if (req.method !== "POST" || (req.url !== "/v1/embeddings" && req.url !== "/replacement/v1/embeddings")) {
 				res.writeHead(404);
 				res.end("Not found");
 				return;
@@ -76,8 +100,9 @@ describe("import pipeline, hybrid search, read, source_info, and Pi extension", 
 			};
 
 			embedCallCount++;
+			embeddingRequests.push(req.url);
 
-			if (serverFailMode === "http500") {
+			if (serverFailMode === "http500" || embedCallCount >= failAtCall || (disableOldEndpoint && req.url === "/v1/embeddings")) {
 				res.writeHead(500, { "content-type": "application/json" });
 				res.end(JSON.stringify({ error: { message: "Simulated upstream failure" } }));
 				return;
@@ -256,6 +281,206 @@ describe("import pipeline, hybrid search, read, source_info, and Pi extension", 
 		assert.equal(info.source.originalFilename, "raft-paper.pdf");
 	});
 
+	it("routes via keyword and vector summaries but still returns original text for details omitted from summaries", async () => {
+		const kb = await createKb("Summaries", tempRoot);
+		const featured = join(pdfDir, "featured.txt");
+		const detail = join(pdfDir, "detail.txt");
+		writeFileSync(featured, "Raft elections select a leader, and a catalyst accelerates the related testing procedure. Technical appendix: the case is named obsidian.\n");
+		writeFileSync(detail, "The protocol defines the physical testing equipment and documents sample preparation. Use a catalyst named moonstone when the container is cold.\n");
+		const config = loadConfig(tempRoot);
+		config.summary = TEST_SUMMARY_MODEL;
+		const batch = await importPdfsToKb({
+			kbIdOrName: kb.id, paths: [featured, detail], cwd: pdfDir, rootDir: tempRoot, config,
+			summarize: async ({ filename }) => filename === "featured.txt"
+				? "Raft elections select a leader, and a catalyst accelerates the related testing procedure."
+				: "This protocol describes physical testing equipment and sample preparation.",
+		});
+		assert.equal(batch.ready.length, 2);
+		const featuredHash = batch.ready.find((item) => item.filename === "featured.txt")!.fullHash!;
+		const idx = new KbSearchIndex(kbIndexDbPath(tempRoot, kb.id));
+		try {
+			const summaries = idx.listIndexedDocuments();
+			assert.equal(summaries.length, 2);
+			assert.match(summaries.find((s) => s.fullHash === featuredHash)!.text, /Raft elections/);
+			assert.deepEqual(idx.searchSummaries({ queryText: "catalyst", limit: 8 }).map((hit) => hit.fullHash), [featuredHash]);
+			assert.deepEqual(idx.searchSummaries({ queryText: "consensus", limit: 8 }), []);
+			assert.equal(idx.searchSummaries({
+				queryText: "consensus", queryVec: deterministicVector("consensus", DIMS),
+				fingerprint: embeddingFingerprint(loadConfig(tempRoot)), limit: 8,
+			})[0]?.fullHash, featuredHash);
+		} finally {
+			idx.close();
+		}
+		const offline = structuredClone(config);
+		offline.embedding.endpoint = "";
+		const search = (query: string) => searchConnectedKbs({ query, connectedKbIds: [kb.id], config: offline, rootDir: tempRoot });
+		const broad = await search("catalyst");
+		assert.equal(broad.hits[0]?.filename, "featured.txt");
+		assert.ok(broad.hits.some((hit) => hit.filename === "detail.txt"));
+		const specific = await search("moonstone");
+		assert.equal(specific.hits[0]?.filename, "detail.txt");
+		assert.match(specific.hits[0].text, /moonstone/);
+		assert.ok(specific.hits[0].citations.some((c) => c.endsWith("p1]")));
+		offline.summary = { mode: "off" };
+		const direct = await search("catalyst");
+		assert.equal(direct.hits.length, broad.hits.length);
+		assert.ok(direct.hits.find((hit) => hit.filename === "featured.txt")!.score < broad.hits[0].score);
+	});
+
+	it("skips summarization when unconfigured or off and keeps passages if the summary model fails", async () => {
+		const kb = await createKb("Optional summaries", tempRoot);
+		const config = loadConfig(tempRoot);
+		assert.deepEqual(config.summary, { mode: "unconfigured" });
+		const modes = [config.summary, { mode: "off" } as const, TEST_SUMMARY_MODEL];
+		let summaryCalls = 0;
+		const summarize: SummarizeDocument = async () => { summaryCalls++; throw new Error("test model failure"); };
+		for (const [i, summary] of modes.entries()) {
+			const input = join(pdfDir, `doc-${i}.txt`);
+			writeFileSync(input, `A searchable passage in test document ${i}.`);
+			const batch = await importPdfsToKb({ kbIdOrName: kb.id, paths: [input], cwd: pdfDir, rootDir: tempRoot,
+				config: { ...config, summary }, summarize });
+			assert.equal(batch.ready.length, 1);
+			if (summary.mode === "model") assert.match(batch.ready[0].summaryWarning!, /test model failure/);
+			else assert.equal(batch.ready[0].summaryWarning, undefined);
+		}
+		assert.equal(summaryCalls, 1);
+		assert.equal((await rebuildKbVectors({ kbIdOrName: kb.id, rootDir: tempRoot,
+			config: { ...config, summary: TEST_SUMMARY_MODEL } })).summaryCount, 0);
+		const idx = new KbSearchIndex(kbIndexDbPath(tempRoot, kb.id));
+		try {
+			assert.equal(idx.chunkCount(), 3);
+			assert.ok(idx.listIndexedDocuments().every((doc) => !doc.text));
+		} finally {
+			idx.close();
+		}
+	});
+
+	it("upgrades v1 indexes and backfills model summaries without touching passage data", async () => {
+		const kb = await createKb("Legacy", tempRoot);
+		const input = join(pdfDir, "legacy.txt");
+		writeFileSync(input, "The archival catalogue documents the original indexes and their migration strategy. It also describes the recovery process.\n");
+		const batch = await importPdfsToKb({ kbIdOrName: kb.id, paths: [input], cwd: pdfDir, rootDir: tempRoot });
+		const fullHash = batch.ready[0].fullHash!;
+		const dbPath = kbIndexDbPath(tempRoot, kb.id);
+		let idx = new KbSearchIndex(dbPath);
+		const before = idx.getChunksForSource(fullHash);
+		// Simulate a v1 DB that already has chunks, vectors and FTS but never had summaries.
+		idx.db.prepare("DELETE FROM embeddings WHERE text_hash IN (SELECT text_hash FROM document_summaries)").run();
+		idx.db.exec("DROP TABLE document_summaries; DROP TABLE summaries_fts; PRAGMA user_version = 1");
+		idx.close();
+		const callsBefore = embedCallCount;
+		const backfill = { kbIdOrName: kb.id, rootDir: tempRoot, summarize: async () => "The archival catalogue describes index recovery." };
+		assert.equal((await backfillKbSummaries(backfill)).summaryCount, 1);
+		assert.equal((await backfillKbSummaries(backfill)).summaryCount, 0);
+		assert.equal(embedCallCount, callsBefore);
+		idx = new KbSearchIndex(dbPath);
+		try {
+			assert.deepEqual(idx.getChunksForSource(fullHash), before);
+			assert.equal(idx.searchSummaries({ queryText: "catalogue", limit: 8 })[0]?.fullHash, fullHash);
+		} finally {
+			idx.close();
+		}
+		await removeSourceFromKb(kb.id, fullHash, tempRoot);
+		idx = new KbSearchIndex(dbPath);
+		try {
+			assert.deepEqual(idx.searchSummaries({ queryText: "catalogue", limit: 8 }), []);
+		} finally {
+			idx.close();
+		}
+	});
+
+	it("rebuilds all vectors with a replacement endpoint, without original files or partial publication", async () => {
+		const kb = await createKb("Provider switch", tempRoot);
+		const input = join(pdfDir, "raft.pdf");
+		const secondInput = join(pdfDir, "compiler.pdf");
+		writeFileSync(input, buildTestPdf([["Raft uses a leader to coordinate replication across the distributed cluster."]]));
+		writeFileSync(secondInput, buildTestPdf([["A compiler uses register allocation to assign locations to live SSA values."]]));
+		const oldConfig = loadConfig(tempRoot);
+		oldConfig.summary = TEST_SUMMARY_MODEL;
+		const batch = await importPdfsToKb({ kbIdOrName: kb.id, paths: [input, secondInput], cwd: pdfDir, rootDir: tempRoot,
+			config: oldConfig, summarize: async ({ filename }) => filename === "raft.pdf" ? "Raft consensus and leader replication." : "Compiler register allocation." });
+		assert.equal(batch.ready.length, 2);
+		const [first, second] = batch.ready;
+		const hashes = [first.fullHash!, second.fullHash!];
+		const readIndex = <T>(fn: (idx: KbSearchIndex) => T): T => {
+			const idx = new KbSearchIndex(kbIndexDbPath(tempRoot, kb.id));
+			try { return fn(idx); } finally { idx.close(); }
+		};
+		const before = readIndex((idx) => hashes.map((hash) => idx.getChunksForSource(hash)));
+		const oldFingerprint = embeddingFingerprint(oldConfig);
+		const pages = loadSourcePages(tempRoot, kb.id, hashes[0]);
+		const oldVector = readIndex((idx) => idx.getCachedEmbedding(before[0][0].textHash, oldFingerprint));
+		const newConfig = structuredClone(oldConfig);
+		newConfig.embedding.endpoint = baseUrl.replace(/\/v1$/, "/replacement/v1");
+		newConfig.embedding.model = "replacement-model";
+		newConfig.embedding.dimensions = 32;
+		newConfig.embedding.batchSize = 1;
+		const newFingerprint = embeddingFingerprint(newConfig);
+		const rebuild = { kbIdOrName: kb.name, rootDir: tempRoot, config: newConfig };
+		disableOldEndpoint = true;
+		const mismatch = await searchConnectedKbs({ query: "distributed cluster", connectedKbIds: [kb.id], rootDir: tempRoot, config: newConfig });
+		assert.match(mismatch.warnings.join("\n"), /rebuild-vectors/);
+		assert.equal(mismatch.hits[0]?.fullHash, hashes[0]);
+		const preRebuildDuplicate = await importPdfsToKb({ kbIdOrName: kb.id, paths: [input], cwd: pdfDir, rootDir: tempRoot, config: newConfig });
+		assert.equal(preRebuildDuplicate.alreadyImported.length, 1);
+		assert.equal(loadSourceMeta(tempRoot, kb.id, hashes[0])?.status, "ready");
+		const callsBefore = embeddingRequests.length;
+
+		// Fail after one successful batch and verify neither fingerprint nor any staged vector was published.
+		failAtCall = embedCallCount + 2;
+		await assert.rejects(rebuildKbVectors(rebuild), /Simulated upstream failure/);
+		failAtCall = Infinity;
+		readIndex((idx) => {
+			assert.equal(idx.indexedFingerprint(), oldFingerprint);
+			assert.deepEqual(hashes.map((hash) => idx.getChunksForSource(hash)), before);
+			assert.deepEqual(idx.getCachedEmbedding(before[0][0].textHash, oldFingerprint), oldVector);
+			assert.equal(idx.getCachedEmbedding(before[0][0].textHash, newFingerprint), undefined);
+		});
+		const controller = new AbortController();
+		await assert.rejects(rebuildKbVectors({
+			...rebuild, signal: controller.signal,
+			onProgress(completed) { if (completed === 1) controller.abort(); },
+		}), /aborted/i);
+		assert.equal(readIndex((idx) => idx.indexedFingerprint()), oldFingerprint);
+
+		const shared = objectPdfPath(tempRoot, hashes[0]);
+		for (const path of [input, secondInput, shared]) renameSync(path, `${path}.away`);
+		const result = await rebuildKbVectors(rebuild);
+		for (const path of [input, secondInput, shared]) renameSync(`${path}.away`, path);
+		assert.deepEqual(embeddingRequests.slice(callsBefore), Array(embeddingRequests.length - callsBefore).fill("/replacement/v1/embeddings"));
+		assert.equal(result.chunkCount, before.flat().length);
+		assert.equal(result.summaryCount, 2);
+		readIndex((idx) => {
+			assert.equal(idx.indexedFingerprint(), newFingerprint);
+			assert.deepEqual(hashes.map((hash) => idx.getChunksForSource(hash)),
+				before.map((chunks) => chunks.map((chunk) => ({ ...chunk, vecFingerprint: newFingerprint }))));
+			assert.equal(idx.vecSearch(deterministicVector("consensus", 32), newFingerprint, 8)[0]?.rid, before[0][0].rid);
+			assert.equal(idx.vecSearch(deterministicVector("consensus", DIMS), oldFingerprint, 8).length, 0);
+			for (const summary of idx.listIndexedDocuments()) {
+				assert.equal(idx.getCachedEmbedding(summaryEmbeddingKey(summary.text), newFingerprint)?.length, 32);
+			}
+		});
+		assert.deepEqual(loadSourcePages(tempRoot, kb.id, hashes[0]), pages);
+		const after = await searchConnectedKbs({ query: "consensus", connectedKbIds: [kb.id], rootDir: tempRoot, config: newConfig });
+		assert.equal(after.warnings.length, 0);
+		assert.equal(after.hits[0]?.fullHash, hashes[0]);
+		assert.ok(after.hits[0].citations.some((c) => c.endsWith("p1]")));
+		const duplicate = await importPdfsToKb({ kbIdOrName: kb.id, paths: [input], cwd: pdfDir, rootDir: tempRoot, config: newConfig });
+		assert.equal(duplicate.alreadyImported.length, 1);
+
+		// Re-run with the same model to repair a missing cache entry and invalidate old query vectors.
+		const queryKey = sha256Text(`query:${newConfig.embedding.queryInstruction}:consensus`);
+		readIndex((idx) => {
+			assert.ok(idx.getCachedEmbedding(queryKey, newFingerprint));
+			idx.db.prepare("DELETE FROM embeddings WHERE text_hash = ? AND fingerprint = ?").run(before[0][0].textHash, newFingerprint);
+		});
+		await rebuildKbVectors(rebuild);
+		readIndex((idx) => {
+			assert.ok(idx.getCachedEmbedding(before[0][0].textHash, newFingerprint));
+			assert.equal(idx.getCachedEmbedding(queryKey, newFingerprint), undefined);
+		});
+	});
+
 	it("registers extension tools/commands and enforces approval modes and session overrides", async () => {
 		const tools = new Map<string, ToolDefinition<any>>();
 		const commands = new Map<string, any>();
@@ -302,18 +527,37 @@ describe("import pipeline, hybrid search, read, source_info, and Pi extension", 
 		assert.ok(markdownTransformer);
 
 		let nextSelectIndex = 0;
+		let lastPrompt = "";
+		const summaryRequests: Array<{ model: string; content: string; systemPrompt: string; maxTokens: number }> = [];
+		const fixedModel = { provider: TEST_SUMMARY_MODEL.provider, id: TEST_SUMMARY_MODEL.model, maxTokens: 2048, contextWindow: 16384 };
+		const activeModel = { ...fixedModel, id: "active-chat" };
+		const availableModels = [fixedModel, activeModel];
 		const statusUpdates = new Map<string, string | undefined>();
 		const notifications: string[] = [];
 		const mockCtx: any = {
 			cwd: pdfDir,
 			hasUI: true,
 			mode: "tui",
+			model: activeModel,
+			modelRegistry: {
+				getAvailable: () => availableModels,
+				find: (provider: string, id: string) => availableModels.find((model) => model.provider === provider && model.id === id),
+				hasConfiguredAuth: () => true,
+				streamSimple: (model: typeof fixedModel, ctx: { systemPrompt: string; messages: Array<{ content: string }> }, opts: { maxTokens: number }) => {
+					summaryRequests.push({ model: model.id, content: ctx.messages[0].content, systemPrompt: ctx.systemPrompt, maxTokens: opts.maxTokens });
+					return { result: async () => ({ stopReason: "stop", content: [{ type: "text", text: "A model-generated research summary." }] }) };
+				},
+			},
 			sessionManager: {
 				getSessionId: () => "session-ext-1",
 				getBranch: () => branchEntries,
 			},
 			ui: {
-				select: async (_title: string, options: string[]) => options[nextSelectIndex],
+				theme: { fg: (color: string, text: string) => color === "error" ? `[red]${text}` : text, bold: (text: string) => text },
+				select: async (title: string, options: string[]) => {
+					lastPrompt = title;
+					return options[nextSelectIndex];
+				},
 				input: async () => "Not needed right now",
 				notify: (msg: string) => {
 					notifications.push(msg);
@@ -330,6 +574,13 @@ describe("import pipeline, hybrid search, read, source_info, and Pi extension", 
 			await h({ type: "session_start", reason: "startup" }, mockCtx);
 		}
 		assert.equal(statusUpdates.get("realkb"), undefined);
+		assert.equal(statusUpdates.get("realkb-summary"), "[red]·📚 NEED SUMMARIZER — /realkb config");
+		const command = commands.get("realkb")!;
+		await command.handler("config summary off", mockCtx);
+		assert.deepEqual(loadConfig(tempRoot).summary, { mode: "off" });
+		assert.equal(statusUpdates.get("realkb-summary"), undefined);
+		await command.handler("config summary unset", mockCtx);
+		assert.match(statusUpdates.get("realkb-summary")!, /NEED SUMMARIZER/);
 
 		// 1. User declines realkb_create when choice index = 1 ("No")
 		nextSelectIndex = 1;
@@ -390,6 +641,26 @@ describe("import pipeline, hybrid search, read, source_info, and Pi extension", 
 			);
 		assert.equal((importRes.details as any).ready.length, 1);
 		assert.ok(progressUpdates.length >= 1, "Expected foreground 1-PDF import to stream progress updates");
+		assert.equal(summaryRequests.length, 0);
+		await command.handler("summaries 001", mockCtx);
+		assert.match(notifications.at(-1)!, /Choose an available summary model/);
+
+		// Navigate the real settings component, filter the Pi catalog, and choose a fixed model.
+		mockCtx.ui.custom = async (factory: any) => {
+			const pane = factory({ terminal: { rows: 30 }, requestRender() {} }, mockCtx.ui.theme, {}, () => {});
+			pane.handleInput("\x1b[B");
+			pane.handleInput("\r");
+			assert.match(pane.render(110).join("\n"), /example\/active-chat/);
+			assert.match(pane.render(110).join("\n"), /Off/);
+			for (const char of "test-chat") pane.handleInput(char);
+			pane.handleInput("\r");
+			pane.handleInput("\x1b");
+		};
+		const embeddingBefore = loadConfig(tempRoot).embedding;
+		await command.handler("config", mockCtx);
+		assert.deepEqual(loadConfig(tempRoot).summary, TEST_SUMMARY_MODEL);
+		assert.deepEqual(loadConfig(tempRoot).embedding, embeddingBefore);
+		assert.equal(statusUpdates.get("realkb-summary"), undefined);
 
 		// 5. Importing >= 2 PDFs defaults to run_in_background = true and sends <realkb-notification> when finished
 		const samplePdf2 = join(pdfDir, "quantum.pdf");
@@ -410,6 +681,7 @@ describe("import pipeline, hybrid search, read, source_info, and Pi extension", 
 		assert.equal((bgRes.details as any).background, true);
 		assert.equal((bgRes.details as any).status, "running");
 		assert.equal((bgRes.details as any).totalFiles, 2);
+		assert.match(lastPrompt, /Document excerpts will also be sent to example\/test-chat/);
 
 		// Wait for background job completion notification
 		for (let i = 0; i < 40 && sentMessages.length === 0; i++) {
@@ -436,8 +708,154 @@ describe("import pipeline, hybrid search, read, source_info, and Pi extension", 
 			.execute("call-7", { query: "Graph coloring register allocation", kbs: ["001"] }, undefined, undefined, mockCtx);
 		assert.ok((mdSearch.details as any).hits.some((h: any) => h.filename === "compiler-notes.md"));
 
-		// 7. Disconnecting all KBs clears the status bar indicator even when KBs exist on disk
-		await commands.get("realkb")!.handler("disconnect 001", mockCtx);
+		// Maintenance commands select an explicit KB and never upload stored text after a declined confirmation.
+		assert.equal(command.getArgumentCompletions("rebuild-vectors compiler")[0].value, "rebuild-vectors 001");
+		assert.equal(summaryRequests.length, 2);
+		assert.ok(summaryRequests.every((request) => request.model === fixedModel.id));
+		assert.match(summaryRequests[0].content, /Surface codes protect logical qubits/);
+		assert.match(summaryRequests[0].systemPrompt, /Overview:.*200–350 words.*Key terms:.*Key details:/s);
+		assert.match(summaryRequests[0].systemPrompt, /author's abstract is included, use it as the primary source/);
+		assert.equal(summaryRequests[0].maxTokens, 1200);
+		mockCtx.ui.confirm = async (_title: string, message: string) => {
+			assert.match(message, /Excerpts from stored text will be sent to example\/test-chat/);
+			return false;
+		};
+		await command.handler("summaries 001", mockCtx);
+		assert.equal(summaryRequests.length, 2);
+		await command.handler("summaries 001", { ...mockCtx, hasUI: false });
+		assert.match(notifications.at(-1)!, /indexed 1 missing summaries/);
+		assert.equal(summaryRequests.length, 3);
+		assert.equal(summaryRequests[2].model, fixedModel.id);
+		const callsBefore = embedCallCount;
+		mockCtx.ui.confirm = async (_title: string, message: string) => {
+			assert.match(message, /Stored text chunks and existing summaries will be sent/);
+			return false;
+		};
+		await command.handler("rebuild-vectors 001", mockCtx);
+		assert.equal(embedCallCount, callsBefore);
+		await command.handler("rebuild-vectors 001", { ...mockCtx, hasUI: false });
+		assert.match(notifications.at(-1)!, /rebuilt vectors for \d+ chunks and 3 summaries/);
+		assert.equal(summaryRequests.length, 3, "Vector rebuild should not call the summary model");
+		assert.ok(embedCallCount > callsBefore);
+
+		// Disconnecting all KBs clears the status bar indicator even when KBs exist on disk.
+		await command.handler("disconnect 001", mockCtx);
 		assert.equal(statusUpdates.get("realkb"), undefined);
+	});
+
+	it("keeps sections.realkb static across KB connections and activates realkb_* tools when docs/agent.md is read", async () => {
+		const tools = new Map<string, ToolDefinition<any>>();
+		const commands = new Map<string, any>();
+		const handlers = new Map<string, Array<(...args: any[]) => any>>();
+		let activeTools = ["read", "bash", "edit", "write"];
+
+		const mockPi = {
+			on(event: string, handler: (...args: any[]) => any) {
+				const list = handlers.get(event) ?? [];
+				list.push(handler);
+				handlers.set(event, list);
+				return () => {};
+			},
+			registerTool(def: ToolDefinition<any>) {
+				tools.set(def.name, def);
+			},
+			registerCommand(name: string, def: any) {
+				commands.set(name, def);
+			},
+			registerMarkdownTransformer() {},
+			registerMessageRenderer() {},
+			sendMessage() {},
+			appendEntry() {},
+			getActiveTools: () => [...activeTools],
+			setActiveTools: (names: string[]) => {
+				activeTools = [...names];
+			},
+		} as unknown as ExtensionAPI;
+
+		realkbExtension(mockPi);
+
+		// Every realkb_* tool starts inactive and omits promptSnippet/promptGuidelines so activation does not patch system sections
+		for (const [name, def] of tools.entries()) {
+			assert.equal((def as any).defaultActive, false, `${name} should set defaultActive: false`);
+			assert.equal((def as any).promptSnippet, undefined, `${name} should omit promptSnippet`);
+			assert.equal((def as any).promptGuidelines, undefined, `${name} should omit promptGuidelines`);
+		}
+
+		const repoRoot = resolve(dirname(new URL(import.meta.url).pathname), "..");
+		const agentDocPath = join(repoRoot, "docs", "agent.md");
+		const mockCtx: any = {
+			cwd: repoRoot,
+			hasUI: true,
+			mode: "tui",
+			sessionManager: {
+				getSessionId: () => "session-lazy-1",
+				getBranch: () => [],
+			},
+			ui: {
+				select: async (_title: string, options: string[]) => options[0],
+				input: async () => "",
+				notify: () => {},
+				setWidget: () => {},
+				theme: { fg: (_color: string, text: string) => text },
+				setStatus: () => {},
+			},
+		};
+
+		for (const h of handlers.get("session_start") ?? []) {
+			await h({ type: "session_start", reason: "startup" }, mockCtx);
+		}
+		assert.deepEqual(activeTools, ["read", "bash", "edit", "write"]);
+
+		const getSection = async (): Promise<string> => {
+			const sysOpts: any = { sections: {} };
+			for (const h of handlers.get("before_agent_start") ?? []) {
+				await h({ type: "before_agent_start", systemPromptOptions: sysOpts }, mockCtx);
+			}
+			return sysOpts.sections.realkb;
+		};
+
+		const sectionBefore = await getSection();
+		assert.match(sectionBefore, /docs\/agent\.md/);
+
+		// Unrelated or failed reads do not activate realkb_* tools
+		for (const h of handlers.get("tool_result") ?? []) {
+			await h({ type: "tool_result", toolName: "read", input: { path: "README.md" }, isError: false }, mockCtx);
+			await h({ type: "tool_result", toolName: "read", input: { path: agentDocPath }, isError: true }, mockCtx);
+		}
+		assert.deepEqual(activeTools, ["read", "bash", "edit", "write"]);
+
+		// Successful read of docs/agent.md activates all 7 realkb_* tools without modifying existing active tools order
+		for (const h of handlers.get("tool_result") ?? []) {
+			await h({ type: "tool_result", toolName: "read", input: { path: "docs/agent.md" }, isError: false }, mockCtx);
+		}
+		assert.deepEqual(activeTools, [
+			"read",
+			"bash",
+			"edit",
+			"write",
+			"realkb_list",
+			"realkb_create",
+			"realkb_connect",
+			"realkb_import",
+			"realkb_search",
+			"realkb_read",
+			"realkb_source_info",
+		]);
+
+		// Creating & disconnecting a KB does NOT alter sections.realkb (preserving prompt cache)
+		await commands.get("realkb")!.handler("create CacheTest", mockCtx);
+		const sectionAfterConnect = await getSection();
+		assert.equal(sectionAfterConnect, sectionBefore);
+
+		await commands.get("realkb")!.handler("disconnect 001", mockCtx);
+		const sectionAfterDisconnect = await getSection();
+		assert.equal(sectionAfterDisconnect, sectionBefore);
+
+		// Fallback: if 'read' is not active at session_start, realkb_* tools activate automatically
+		activeTools = ["bash"];
+		for (const h of handlers.get("session_start") ?? []) {
+			await h({ type: "session_start", reason: "startup" }, mockCtx);
+		}
+		assert.ok(activeTools.includes("realkb_search"));
 	});
 });
