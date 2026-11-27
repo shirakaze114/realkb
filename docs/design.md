@@ -182,9 +182,10 @@ Search text
 - `config.json`: global preferences (`approvalMode`: `"ask" | "yolo"`, default `"ask"`, and OpenAI-compatible `embedding` settings); not session connections. Keep file permissions `0600`.
 - `state.json`: internal durable state such as `lastKbId` so deleted KB numbers are never reused.
 - `kbs/<kb-id>/kb.json`: the KB's name, permanent numeric ID, and details. Renaming the KB does not change its identity. `001` and `002` above illustrate the numeric IDs; their allocation must never reuse a deleted KB's number.
-- `objects/<full-hash>.pdf`: one unchanged original PDF per unique SHA-256 file hash, shared across KBs and independent of the input file's continued existence. This supersedes storing `original.pdf` separately inside each KB source folder.
+- `objects/<full-hash>.pdf`: for normal imports, one unchanged original PDF per unique SHA-256 file hash is shared across KBs and independent of the input file's continued existence. Zotero references do not create an object or filesystem link.
 - `sources/<source-hash>/`: a source's membership and extracted data in this KB, using its full SHA-256 hash internally rather than a shortened citation prefix.
-- `source.json`: references the shared original and holds document information such as original filename, full hash, assigned short hash, import date, and processing status. A metadata reference is sufficient; an operating-system symlink is not required.
+- `source.json`: holds the original filename, full hash, assigned short hash, import date, processing status, and optional shared object path. The object path is absent for Zotero-only sources.
+- `kbs/<kb-id>/zotero.json`: a read-only Zotero Local API binding to one selected collection, scoped to its Zotero server ID and library ID. Attachment keys map to the indexed SHA-256 and the last known local path. Explicit refresh checks a complete collection snapshot against the saved binding, confirms before any changes, and reuses unchanged hashes. Only verified, still-matching paths are linked from citations.
 - Sharing original storage does not connect KBs or grant access to unrelated sources. Never auto-delete PDFs in `objects/` when a source or KB is removed; `/realkb cleanup` explicitly removes unreferenced PDFs in `objects/` that are no longer referenced by any KB.
 - `pages.json`: full extracted text organized by PDF page, retaining page-numbered figure markers (`[FIG p7-1]`). Keep this text, not just search chunks.
 - `index/search.sqlite`: rebuildable chunks and vector-search data using SQLite with `sqlite-vec`; exact database schema remains open.
@@ -197,7 +198,7 @@ Search text
 ## Future scope — not for v1
 
 - **Implemented (`/realkb manage`, `/realkb search`, & `/realkb config`)**: Interactive 2-pane, 2-tab TUI overlay (`/realkb manage`, modeled after `realtasks`'s `/tasks` TUI) to browse/create/rename/delete KBs, inspect/view/import/retry/remove sources, search within a KB (`/`), toggle session connections, run `objects/` cleanup, and view/control import job logs; dedicated `/realkb search [query]` TUI page with scope switching, passage preview, and full source content viewer (`Enter`); separate `SettingsList` overlay for `/realkb config` / `/realkb settings`.
-- Zotero-connect.
+- **Implemented (`/realkb zotero connect`, `/realkb zotero refresh`)**: Reference-only indexing for local Zotero 10+ PDF attachments, with manual, previewed refresh; no Zotero writes or PDF copying. Recursive collection sync and background refresh are out of scope.
 - Knowledge-connect (meaning and scope to be clarified).
 - Per-KB embedding-model selection and multi-model retrieval.
 

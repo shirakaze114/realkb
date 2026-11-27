@@ -926,6 +926,10 @@ export class RealkbManageOverlay implements Component, Focusable {
 				this.setFlash(`"${src.originalFilename}" is already ready.`);
 				return;
 			}
+			if (src.objectRelPath === undefined) {
+				this.setFlash(`Retry Zotero attachments with /realkb zotero refresh ${kb.id}.`);
+				return;
+			}
 			const stored = objectPdfPath(this.rootDir, src.fullHash);
 			const retryPath = existsSync(src.originalPath)
 				? src.originalPath
@@ -1412,10 +1416,9 @@ export class RealkbManageOverlay implements Component, Focusable {
 			if (showDetailFooter && curSrc) {
 				while (right.length < rows - detailRows) right.push("");
 				right.push(th.fg("borderMuted", ` ${"─".repeat(Math.max(4, rightW - 2))}`));
-				right.push(
-					th.fg("dim", ` Stored: ${objectPdfPath(this.rootDir, curSrc.fullHash)}`),
-				);
-				right.push(th.fg("dim", ` Origin: ${curSrc.originalPath}`));
+				const referenced = curSrc.objectRelPath === undefined;
+				right.push(th.fg("dim", referenced ? " Zotero PDF reference (no local copy in realkb)" : ` Stored: ${objectPdfPath(this.rootDir, curSrc.fullHash)}`));
+				right.push(th.fg("dim", ` ${referenced ? "Indexed from" : "Origin"}: ${curSrc.originalPath}`));
 			}
 		}
 

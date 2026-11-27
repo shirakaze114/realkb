@@ -68,12 +68,14 @@ import { openManageOverlay } from "./manage-ui.ts";
 import { openSearchOverlay } from "./search-ui.ts";
 import { openSettingsOverlay } from "./settings-ui.ts";
 import { createPiSummarizer, findSummaryModel } from "./summarizer.ts";
+import { handleZoteroCommand } from "./zotero-ui.ts";
 
 const SUBCOMMANDS: Array<{ name: string; description: string }> = [
 	{ name: "manage", description: "Open the interactive TUI manager for KBs, sources, and import jobs" },
 	{ name: "search", description: "Open the interactive TUI search page: /realkb search [query]" },
 	{ name: "summaries", description: "Generate missing summaries with your chosen Pi model: /realkb summaries <kb>" },
 	{ name: "rebuild-vectors", description: "Re-embed stored text with the configured service: /realkb rebuild-vectors <kb>" },
+	{ name: "zotero", description: "Connect or refresh a Zotero collection: /realkb zotero connect|refresh [kb]" },
 	{ name: "list", description: "List local knowledge bases and their session connection status" },
 	{ name: "status", description: "List knowledge bases currently connected to this session" },
 	{ name: "create", description: "Create a new knowledge base: /realkb create <name>" },
@@ -973,6 +975,7 @@ export default function realkbExtension(pi: ExtensionAPI): void {
 			const lines: string[] = [
 				`Source: ${res.documentCitation} "${res.source.originalFilename}" — KB ${res.kb.id} ("${res.kb.name}")`,
 			];
+			if (res.originalUnavailableReason) lines.push(`⚠ ${res.originalUnavailableReason}`);
 
 			if (res.source.unreadablePages.length > 0) {
 				lines.push(
@@ -995,7 +998,7 @@ export default function realkbExtension(pi: ExtensionAPI): void {
 		name: "realkb_source_info",
 		label: "realkb source info",
 		description:
-			"Resolve a specific source reference (`001_c676ea9`, `[rkb:001_c676ea9p7]`, or `001:c676ea9`) and return its metadata, extraction coverage, and stored original file path. Works even if that KB is not currently connected, without connecting the KB or granting search/read access.",
+			"Resolve a specific source reference (`001_c676ea9`, `[rkb:001_c676ea9p7]`, or `001:c676ea9`) and return its metadata, extraction coverage, and original file path when available. Works even if that KB is not currently connected, without connecting the KB or granting search/read access.",
 		parameters: Type.Object({
 			ref: Type.String({
 				minLength: 5,
@@ -1011,7 +1014,7 @@ export default function realkbExtension(pi: ExtensionAPI): void {
 				`Knowledge Base: ${info.kb.id} ("${info.kb.name}") [${sessionState.isConnected(info.kb.id) ? "connected" : "disconnected"}]`,
 				`Original Filename: ${info.source.originalFilename}`,
 				`Status: ${info.source.status}${info.source.failingStep ? ` (failed at ${info.source.failingStep}: ${info.source.error ?? ""})` : ""}`,
-				`Stored Original File: ${info.pdfPath}`,
+				info.pdfPath ? `Original File: ${info.pdfPath}` : `Original File: ${info.originalUnavailableReason ?? "Unavailable"}`,
 				`SHA-256: ${info.source.fullHash} (short hash: ${info.source.shortHash})`,
 				`Page Coverage: ${info.source.usableTextPages}/${info.source.pageCount} page(s) with selectable text, ${info.source.figureCount} figure marker(s), ${info.source.chunkCount ?? 0} indexed chunk(s)`,
 			];
@@ -1187,7 +1190,7 @@ export default function realkbExtension(pi: ExtensionAPI): void {
 	};
 
 	pi.registerCommand("realkb", {
-		description: "Manage PDF knowledge bases: manage, search, summaries, rebuild-vectors, list, create, connect, disconnect, jobs, stop, config, settings, cleanup",
+		description: "Manage PDF knowledge bases: manage, search, summaries, rebuild-vectors, zotero, list, create, connect, disconnect, jobs, stop, config, settings, cleanup",
 		getArgumentCompletions: (prefix: string): AutocompleteItem[] | null => {
 			const trimmed = prefix.trimStart();
 			if (!trimmed.includes(" ")) {
@@ -1203,6 +1206,15 @@ export default function realkbExtension(pi: ExtensionAPI): void {
 			const [sub, ...rest] = trimmed.split(/\s+/);
 			const subLower = sub.toLowerCase();
 			const argPrefix = rest.join(" ").toLowerCase();
+			if (subLower === "zotero") {
+				const [action, ...target] = rest;
+				if (!target.length) return ["connect", "refresh"].filter((a) => a.startsWith(action?.toLowerCase() ?? ""))
+					.map((a) => ({ value: `zotero ${a}`, label: a }));
+				if (action !== "connect" && action !== "refresh") return null;
+				const prefix = target.join(" ").toLowerCase();
+				return listKbs(getRootDir()).filter((k) => k.id.startsWith(prefix) || k.name.toLowerCase().includes(prefix))
+					.map((k) => ({ value: `zotero ${action} ${k.id}`, label: `${k.id} (${k.name})` }));
+			}
 			if (subLower === "summaries" || subLower === "rebuild-vectors") {
 				const matches = listKbs(getRootDir())
 					.filter((kb) => kb.id.startsWith(argPrefix) || kb.name.toLowerCase().includes(argPrefix))
@@ -1478,6 +1490,11 @@ export default function realkbExtension(pi: ExtensionAPI): void {
 				return;
 			}
 
+			if (sub === "zotero") {
+				await handleZoteroCommand(rest, ctx, rootDir, runKbMaintenance);
+				return;
+			}
+
 			if (sub === "summaries" || sub === "rebuild-vectors") {
 				if (!rest) {
 					ctx.ui.notify(`Usage: /realkb ${sub} <kb-id-or-name>`, "warning");
@@ -1541,7 +1558,7 @@ export default function realkbExtension(pi: ExtensionAPI): void {
 			}
 
 			ctx.ui.notify(
-				"realkb subcommands: manage, search [query], summaries <kb>, rebuild-vectors <kb>, list, status, create <name>, connect [id-or-name], disconnect [id-or-name], jobs, stop [id|all], config, settings, cleanup",
+				"realkb subcommands: manage, search [query], summaries <kb>, rebuild-vectors <kb>, zotero connect|refresh [kb], list, status, create <name>, connect [id-or-name], disconnect [id-or-name], jobs, stop [id|all], config, settings, cleanup",
 				"info",
 			);
 		},

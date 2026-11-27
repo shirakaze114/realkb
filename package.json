@@ -1,6 +1,6 @@
 {
   "name": "realkb",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "description": "Local PDF knowledge bases for Pi with session-scoped connections, structure-aware chunking, hybrid sqlite-vec + FTS5 retrieval, and traceable page citations",
   "type": "module",
   "license": "MIT",

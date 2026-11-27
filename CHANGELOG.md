@@ -4,7 +4,10 @@ All notable changes to `realkb` will be documented in this file.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-11-27
+
 ### Added
+- **Zotero Connect**: Link a local Zotero 10+ collection and manually preview and refresh its indexed PDFs. realkb stores references and searchable text without copying PDFs or writing to Zotero; citations link to the matching original version when available.
 - **Summary-first search**: Choose a fixed model from Pi in `/realkb config` or turn summaries off. The footer warns when no usable summary model is configured. When enabled, imports index model-generated summaries alongside passages, and `/realkb summaries <kb>` backfills missing summaries. Results still cite original text.
 - **Vector rebuild**: `/realkb rebuild-vectors <kb>` regenerates vectors for stored chunks and available summaries with the configured embedding service, atomically replacing the index without calling the old service, regenerating summaries, or re-importing source files.
 

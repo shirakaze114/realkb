@@ -57,7 +57,8 @@ export interface SourceMeta {
 	shortHash: string;
 	originalFilename: string;
 	originalPath: string;
-	objectRelPath: string;
+	/** Absent for Zotero-managed references; no PDF is stored by realkb. */
+	objectRelPath?: string;
 	sourceType?: SupportedSourceExt;
 	fileSize: number;
 	importedAt: string;
@@ -489,10 +490,14 @@ export function formatCitation(kbId: string, shortHash: string, page?: number): 
  * Format a clickable `file://` URL to the stored original source file (with `#page=N` when a PDF page is given).
  */
 export function formatPdfFileUrl(rootDir: string, fullHash: string, page?: number): string {
-	const filePath = objectPdfPath(rootDir, fullHash);
-	const base = pathToFileURL(filePath).href;
+	const path = objectPdfPath(rootDir, fullHash);
+	return formatOriginalFileUrl(path, path.toLowerCase().endsWith(".pdf"), page);
+}
+
+export function formatOriginalFileUrl(filePath: string, isPdf: boolean, page?: number): string {
+	const base = pathToFileURL(filePath).href.replaceAll("(", "%28").replaceAll(")", "%29");
 	if (
-		filePath.toLowerCase().endsWith(".pdf") &&
+		isPdf &&
 		page !== undefined &&
 		Number.isInteger(page) &&
 		page >= 1
@@ -709,18 +714,12 @@ export async function cleanupUnreferencedObjects(rootDir = defaultRealkbDir()): 
 				if (!existsSync(sourcesPath)) continue;
 				for (const srcEntry of readdirSync(sourcesPath, { withFileTypes: true })) {
 					if (!srcEntry.isDirectory() || srcEntry.name.startsWith(".")) continue;
+					const meta = loadSourceMeta(rootDir, kbEntry.name, srcEntry.name);
+					// References to Zotero files do not hold a managed copy in objects/.
+					if (meta?.fullHash === srcEntry.name && meta.objectRelPath === undefined) continue;
+					// Keep the folder name as a conservative fallback for missing/damaged metadata.
 					referenced.add(srcEntry.name.toLowerCase());
-					const metaPath = join(sourcesPath, srcEntry.name, "source.json");
-					if (existsSync(metaPath)) {
-						try {
-							const meta = JSON.parse(readFileSync(metaPath, "utf8")) as Partial<SourceMeta>;
-							if (typeof meta.fullHash === "string") {
-								referenced.add(meta.fullHash.toLowerCase());
-							}
-						} catch {
-							// keep folder name in referenced set to be safe
-						}
-					}
+					if (typeof meta?.fullHash === "string") referenced.add(meta.fullHash.toLowerCase());
 				}
 			}
 		}

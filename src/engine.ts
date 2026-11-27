@@ -1,5 +1,5 @@
 import { basename, extname } from "node:path";
-import { existsSync, rmSync, statSync } from "node:fs";
+import { existsSync, rmSync } from "node:fs";
 import { chunkDocumentPages } from "./chunker.ts";
 import { defaultRealkbDir, loadConfig, type RealkbConfig } from "./config.ts";
 import { type ChunkSearchHit, type DocumentSummary, KbSearchIndex, type StoredChunkRow } from "./db.ts";
@@ -11,12 +11,13 @@ import {
 	ensureSharedOriginalPdf,
 	ensureStorageDirs,
 	formatCitation,
-	formatPdfFileUrl,
+	formatOriginalFileUrl,
 	hashFileSha256,
 	inspectImportPaths,
 	kbIndexDbPath,
 	type KbMeta,
 	listKbs,
+	listSourcesInKb,
 	loadSourceMeta,
 	loadSourcePages,
 	normalizeSourceExt,
@@ -32,6 +33,10 @@ import {
 	type SupportedSourceExt,
 } from "./storage.ts";
 import { summaryEmbeddingKey, type SummarizeDocument } from "./summary.ts";
+import {
+	loadZoteroConnection, matchingZoteroPath, readZoteroPdf, sameZoteroCollection, saveZoteroConnection,
+	type ZoteroChange, type ZoteroClient, type ZoteroRefreshPlan,
+} from "./zotero.ts";
 
 export interface DocumentImportOutcome {
 	inputPath: string;
@@ -98,8 +103,9 @@ export interface SearchResultPassage {
 	evidencePages: number[];
 	citations: string[];
 	documentCitation: string;
-	pdfPath: string;
-	pdfUrl: string;
+	pdfPath?: string;
+	pdfUrl?: string;
+	originalUnavailableReason?: string;
 	score: number;
 	text: string;
 }
@@ -117,8 +123,9 @@ export interface ReadExecutionResult {
 	kb: KbMeta;
 	source: SourceMeta;
 	mode: "chunks" | "pages";
-	pdfPath: string;
-	pdfUrl: string;
+	pdfPath?: string;
+	pdfUrl?: string;
+	originalUnavailableReason?: string;
 	documentCitation: string;
 	citations: string[];
 	passages: Array<{
@@ -138,8 +145,25 @@ export interface SourceInfoResult {
 	requestedPage?: number;
 	citation: string;
 	documentCitation: string;
-	pdfPath: string;
-	pdfUrl: string;
+	pdfPath?: string;
+	pdfUrl?: string;
+	originalUnavailableReason?: string;
+}
+
+function resolveOriginal(rootDir: string, kbId: string, source: SourceMeta) {
+	if (source.objectRelPath !== undefined) {
+		const path = objectPdfPath(rootDir, source.fullHash);
+		return { path, isPdf: source.sourceType ? source.sourceType === "pdf" : path.toLowerCase().endsWith(".pdf") };
+	}
+	const path = matchingZoteroPath(rootDir, kbId, source.fullHash);
+	return { path, isPdf: true, reason: path ? undefined :
+		`Zotero PDF is missing, moved, or no longer matches the indexed version. Run /realkb zotero refresh ${kbId}.` };
+}
+
+function originalFileDetails(original: ReturnType<typeof resolveOriginal> | undefined, page?: number) {
+	return original?.path
+		? { pdfPath: original.path, pdfUrl: formatOriginalFileUrl(original.path, original.isPdf, page) }
+		: { originalUnavailableReason: original?.reason };
 }
 
 function mergeTextWithOverlap(firstText: string, secondText: string): string {
@@ -160,6 +184,7 @@ function deduplicateAndMergeAdjacentHits(
 ): SearchResultPassage[] {
 	const out: SearchResultPassage[] = [];
 	const bySourceChunk = new Map<string, number>();
+	const originals = new Map<string, ReturnType<typeof resolveOriginal> | undefined>();
 
 	for (const { kb, hit } of rawHits) {
 		const ch = hit.chunk;
@@ -192,6 +217,11 @@ function deduplicateAndMergeAdjacentHits(
 		const evidencePages =
 			hit.evidencePages.length > 0 ? hit.evidencePages : [ch.pageStart];
 		const citations = evidencePages.map((p) => formatCitation(kb.id, ch.shortHash, p));
+		const sourceKey = `${kb.id}:${ch.fullHash}`;
+		if (!originals.has(sourceKey)) {
+			const source = loadSourceMeta(rootDir, kb.id, ch.fullHash);
+			originals.set(sourceKey, source ? resolveOriginal(rootDir, kb.id, source) : undefined);
+		}
 		const passage: SearchResultPassage = {
 			kbId: kb.id,
 			kbName: kb.name,
@@ -204,8 +234,7 @@ function deduplicateAndMergeAdjacentHits(
 			evidencePages,
 			citations,
 			documentCitation: formatCitation(kb.id, ch.shortHash),
-			pdfPath: objectPdfPath(rootDir, ch.fullHash),
-			pdfUrl: formatPdfFileUrl(rootDir, ch.fullHash, evidencePages[0]),
+			...originalFileDetails(originals.get(sourceKey), evidencePages[0]),
 			score: hit.score,
 			text: ch.text,
 		};
@@ -227,11 +256,13 @@ async function importSinglePdfLocked(params: {
 	counts: { ready: number; skipped: number; failed: number };
 	embedder: Embedder;
 	index: KbSearchIndex;
+	/** If present, index these verified Zotero bytes without storing an original copy. */
+	zoteroHash?: string;
 	summarize?: SummarizeDocument;
 	signal?: AbortSignal;
 	onProgress?: (event: ImportProgressEvent) => void;
 }): Promise<DocumentImportOutcome> {
-	const { rootDir, kb, inputPath, fileIndex, totalFiles, counts, embedder, index, summarize, signal, onProgress } = params;
+	const { rootDir, kb, inputPath, fileIndex, totalFiles, counts, embedder, index, zoteroHash, summarize, signal, onProgress } = params;
 	const filename = basename(inputPath);
 	const fingerprint = embedder.fingerprint;
 	const emit = (
@@ -258,10 +289,13 @@ async function importSinglePdfLocked(params: {
 
 	let fullHash: string;
 	let fileSize: number;
+	let zoteroBytes: Buffer | undefined;
 	try {
-		const hashed = hashFileSha256(inputPath);
+		const hashed = zoteroHash ? readZoteroPdf(inputPath) : hashFileSha256(inputPath);
+		if (zoteroHash && hashed.fullHash !== zoteroHash) throw new Error("Attachment changed since preview; refresh again.");
 		fullHash = hashed.fullHash;
-		fileSize = statSync(inputPath).size;
+		fileSize = hashed.bytes.length;
+		if (zoteroHash) zoteroBytes = hashed.bytes;
 	} catch (err) {
 		return {
 			inputPath,
@@ -275,11 +309,23 @@ async function importSinglePdfLocked(params: {
 	const shortHash = assignShortHash(rootDir, kb.id, fullHash);
 	const citation = formatCitation(kb.id, shortHash);
 	const existing = loadSourceMeta(rootDir, kb.id, fullHash);
-	const sourceType: SupportedSourceExt = normalizeSourceExt(extname(inputPath)) ?? "pdf";
-	const objectRelPath = `objects/${fullHash}.${sourceType}`;
+	const sourceType: SupportedSourceExt = zoteroHash ? "pdf" : normalizeSourceExt(extname(inputPath)) ?? "pdf";
+	const objectRelPath = zoteroHash ? existing?.objectRelPath : `objects/${fullHash}.${sourceType}`;
+	const alreadyReady = existing?.status === "ready" && index.getChunksForSource(fullHash).length > 0;
+	let storedOriginal = inputPath;
+	try {
+		// An explicit file import promotes a reference-only source to a managed copy.
+		if (!zoteroHash && (!alreadyReady || !existing.objectRelPath)) {
+			storedOriginal = ensureSharedOriginalPdf(rootDir, fullHash, inputPath, sourceType);
+			if (alreadyReady) saveSourceMeta(rootDir, kb.id, { ...existing, objectRelPath, originalPath: inputPath });
+		}
+	} catch (err) {
+		return { inputPath, filename, fullHash, shortHash, citation, outcome: "failed", failingStep: "extract",
+			reason: `Failed to store shared original file: ${err instanceof Error ? err.message : String(err)}` };
+	}
 
-	// Re-importing a ready source is a no-op; switching providers is a whole-KB rebuild.
-	if (existing?.status === "ready" && index.getChunksForSource(fullHash).length > 0) {
+	// Re-importing an indexed source otherwise leaves its index alone.
+	if (alreadyReady) {
 		return {
 			inputPath,
 			filename: existing.originalFilename || filename,
@@ -292,23 +338,6 @@ async function importSinglePdfLocked(params: {
 			unreadablePages: existing.unreadablePages,
 			figureCount: existing.figureCount,
 			chunkCount: existing.chunkCount,
-		};
-	}
-
-	// Ensure shared original source file in objects/<fullHash>.<ext>
-	let storedPdfPath: string;
-	try {
-		storedPdfPath = ensureSharedOriginalPdf(rootDir, fullHash, inputPath, sourceType);
-	} catch (err) {
-		return {
-			inputPath,
-			filename,
-			fullHash,
-			shortHash,
-			citation,
-			outcome: "failed",
-			failingStep: "extract",
-			reason: `Failed to store shared original file: ${err instanceof Error ? err.message : String(err)}`,
 		};
 	}
 
@@ -347,8 +376,8 @@ async function importSinglePdfLocked(params: {
 		try {
 			pagesData =
 				sourceType === "pdf"
-					? await extractPdfPages(storedPdfPath, fullHash)
-					: extractTextPages(storedPdfPath, fullHash);
+					? await extractPdfPages(zoteroBytes ?? storedOriginal, fullHash)
+					: extractTextPages(storedOriginal, fullHash);
 			saveSourcePages(rootDir, kb.id, pagesData);
 		} catch (err) {
 			const reason = `Text extraction failed: ${err instanceof Error ? err.message : String(err)}`;
@@ -839,6 +868,134 @@ export async function importPdfsToKb(params: {
 	);
 }
 
+export interface ZoteroRefreshResult {
+	linked: number;
+	moved: number;
+	removed: number;
+	failed: Array<{ title: string; reason: string }>;
+	summaryWarnings: Array<{ title: string; reason: string }>;
+	removalWarning?: string;
+}
+
+/** Apply only the reviewed collection snapshot under the same lock as ordinary imports. */
+export async function applyZoteroRefresh(params: {
+	rootDir: string;
+	plan: ZoteroRefreshPlan;
+	client: ZoteroClient;
+	config?: RealkbConfig;
+	embedder?: Embedder;
+	summarize?: SummarizeDocument;
+	signal?: AbortSignal;
+	onProgress?: (event: ImportProgressEvent) => void;
+}): Promise<ZoteroRefreshResult> {
+	const { rootDir, plan, client, signal } = params;
+	return withFileLock(rootDir, "import", async () => {
+		signal?.throwIfAborted();
+		const kb = resolveKb(rootDir, plan.kb.id);
+		if (!kb) throw new Error(`Knowledge base ${plan.kb.id} was deleted.`);
+		const previous = loadZoteroConnection(rootDir, kb.id);
+		if (previous?.revision !== plan.revision || (previous && !sameZoteroCollection(previous.collection, plan.collection))) {
+			throw new Error("The realkb connection changed since preview. Preview it again before applying.");
+		}
+		const presentKeys = new Set(plan.changes.filter((change) => change.action !== "remove").map((change) => change.attachment.key));
+		const checkSnapshot = async () => {
+			const current = await client.snapshot(plan.collection, signal);
+			if (current.libraryVersion !== plan.libraryVersion || current.attachments.length !== presentKeys.size ||
+				current.attachments.some((a) => !presentKeys.has(a.key))) {
+				throw new Error("Zotero changed since preview. Preview it again before applying.");
+			}
+		};
+		await checkSnapshot();
+		signal?.throwIfAborted();
+
+		const config = params.config ?? loadConfig(rootDir);
+		const embedder = params.embedder ?? new Embedder(config);
+		const index = new KbSearchIndex(kbIndexDbPath(rootDir, kb.id));
+		const refs = new Map(previous?.attachments.map((a) => [a.key, a]));
+		const save = () => saveZoteroConnection(rootDir, kb.id, plan.collection, refs.values());
+		const result: ZoteroRefreshResult = { linked: 0, moved: 0, removed: 0, failed: [], summaryWarnings: [] };
+		const work = plan.changes.filter((c): c is Exclude<ZoteroChange, { action: "remove" | "unchanged" | "unavailable" }> =>
+			c.action === "add" || c.action === "replace" || c.action === "retry" || c.action === "move");
+		const counts = { ready: 0, skipped: 0, failed: 0 };
+		try {
+			save();
+			for (const [i, { attachment, action }] of work.entries()) {
+				signal?.throwIfAborted();
+				// Re-resolve the path so a linked file moved after preview is not silently adopted.
+				const currentPath = await client.attachmentPath(plan.collection, attachment.key, signal);
+				if (currentPath !== attachment.path) {
+					result.failed.push({ title: attachment.title, reason: "Attachment path changed since preview. Refresh again." });
+					continue;
+				}
+				if (action === "move") {
+					try {
+						if (readZoteroPdf(attachment.path).fullHash !== attachment.fullHash ||
+							loadSourceMeta(rootDir, kb.id, attachment.fullHash)?.status !== "ready" ||
+							index.getChunksForSource(attachment.fullHash).length === 0) throw new Error("Source changed since preview. Refresh again.");
+					} catch (err) {
+						result.failed.push({ title: attachment.title, reason: err instanceof Error ? err.message : String(err) });
+						continue;
+					}
+					refs.set(attachment.key, attachment);
+					save();
+					result.moved++;
+					continue;
+				}
+				const outcome = await importSinglePdfLocked({
+					rootDir, kb, inputPath: attachment.path, zoteroHash: attachment.fullHash,
+					fileIndex: i + 1, totalFiles: work.length, counts, embedder, index,
+					summarize: config.summary.mode === "model" ? params.summarize : undefined,
+					signal, onProgress: params.onProgress,
+				});
+				signal?.throwIfAborted();
+				if (outcome.outcome === "failed") {
+					counts.failed++;
+					result.failed.push({ title: attachment.title, reason: outcome.reason ?? "Indexing failed." });
+					continue;
+				}
+				if (outcome.outcome === "ready") counts.ready++;
+				else counts.skipped++;
+				if (outcome.summaryWarning) result.summaryWarnings.push({ title: attachment.title, reason: outcome.summaryWarning });
+				refs.set(attachment.key, attachment);
+				save();
+				result.linked++;
+			}
+
+			const removed = plan.changes.filter((c) => c.action === "remove");
+			if (removed.length) {
+				try {
+					await checkSnapshot();
+					signal?.throwIfAborted();
+				} catch (err) {
+					signal?.throwIfAborted();
+					result.removalWarning = `Skipped removals: ${err instanceof Error ? err.message : String(err)}`;
+				}
+				if (!result.removalWarning) {
+					for (const { attachment } of removed) if (refs.delete(attachment.key)) result.removed++;
+					save();
+				}
+			}
+			return result;
+		} finally {
+			try {
+				// Keep hashes still held by any Zotero attachment, and all manually imported copies.
+				// Read the committed manifest so a failed manifest write never triggers a deletion.
+				const committed = loadZoteroConnection(rootDir, kb.id);
+				if (committed) {
+					const held = new Set(committed.attachments.map((a) => a.fullHash));
+					for (const source of listSourcesInKb(rootDir, kb.id)) {
+						if (source.objectRelPath !== undefined || held.has(source.fullHash)) continue;
+						index.deleteDocumentChunks(source.fullHash);
+						rmSync(sourceDir(rootDir, kb.id, source.fullHash), { recursive: true, force: true });
+					}
+				}
+			} finally {
+				index.close();
+			}
+		}
+	}, { ttlMs: 300_000, waitMs: 120_000 });
+}
+
 /** Generate missing keyword-searchable summaries from indexed text, without re-importing. */
 export async function backfillKbSummaries(params: {
 	kbIdOrName: string;
@@ -1105,7 +1262,7 @@ export function readFromKb(params: {
 	}
 
 	const documentCitation = formatCitation(kb.id, source.shortHash);
-	const pdfPath = objectPdfPath(rootDir, source.fullHash);
+	const original = resolveOriginal(rootDir, kb.id, source);
 
 	// Mode 1: Chunk read (`chunk` index specified)
 	if (params.chunk !== undefined) {
@@ -1145,8 +1302,7 @@ export function readFromKb(params: {
 			kb,
 			source,
 			mode: "chunks",
-			pdfPath,
-			pdfUrl: formatPdfFileUrl(rootDir, source.fullHash, firstPage),
+			...originalFileDetails(original, firstPage),
 			documentCitation,
 			citations: [...citationSet],
 			passages,
@@ -1194,8 +1350,7 @@ export function readFromKb(params: {
 		kb,
 		source,
 		mode: "pages",
-		pdfPath,
-		pdfUrl: formatPdfFileUrl(rootDir, source.fullHash, startPage),
+		...originalFileDetails(original, startPage),
 		documentCitation,
 		citations,
 		passages,
@@ -1225,17 +1380,13 @@ export function getSourceInfo(ref: string, rootDir = defaultRealkbDir()): Source
 	}
 	const documentCitation = formatCitation(kb.id, source.shortHash);
 	const citation = formatCitation(kb.id, source.shortHash, parsed.page);
-	const pdfPath = objectPdfPath(rootDir, source.fullHash);
-	const pdfUrl = formatPdfFileUrl(rootDir, source.fullHash, parsed.page);
-
 	return {
 		kb,
 		source,
 		requestedPage: parsed.page,
 		citation,
 		documentCitation,
-		pdfPath,
-		pdfUrl,
+		...originalFileDetails(resolveOriginal(rootDir, kb.id, source), parsed.page),
 	};
 }
 
@@ -1291,6 +1442,7 @@ export function linkifyCitationsInMarkdown(markdown: string, rootDir = defaultRe
 	// Split out fenced code blocks and inline code spans so we never modify code.
 	const protectedSegments = markdown.split(/(```[\s\S]*?```|`[^`\n]+`)/g);
 	const citationRe = /(?<!\[)\[rkb:(\d+)_([0-9a-fA-F]{7,64})(?:p([1-9]\d*))?\](?!\()/g;
+	const originals = new Map<string, ReturnType<typeof resolveOriginal>>();
 
 	for (let i = 0; i < protectedSegments.length; i += 2) {
 		protectedSegments[i] = protectedSegments[i].replace(
@@ -1302,7 +1454,14 @@ export function linkifyCitationsInMarkdown(markdown: string, rootDir = defaultRe
 					const src = resolveSourceInKb(rootDir, kb.id, rawHash);
 					if (!src) return fullMatch;
 					const page = rawPage ? Number.parseInt(rawPage, 10) : undefined;
-					const url = formatPdfFileUrl(rootDir, src.fullHash, page);
+					const key = `${kb.id}:${src.fullHash}`;
+					let original = originals.get(key);
+					if (!original) {
+						original = resolveOriginal(rootDir, kb.id, src);
+						originals.set(key, original);
+					}
+					if (!original.path) return fullMatch;
+					const url = formatOriginalFileUrl(original.path, original.isPdf, page);
 					const kbDisplay = Number.parseInt(kb.id, 10);
 					const label =
 						page !== undefined

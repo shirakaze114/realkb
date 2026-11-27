@@ -168,8 +168,8 @@ function assemblePageText(
  * Extract per-page text, line layout metadata, and `[FIG pX-Y]` figure markers from a PDF file
  * using bundled `pdfjs-dist`. Does not perform OCR or export external image files.
  */
-export async function extractPdfPages(pdfPath: string, fullHash: string): Promise<PagesData> {
-	const rawBytes = readFileSync(pdfPath);
+export async function extractPdfPages(input: string | Uint8Array, fullHash: string): Promise<PagesData> {
+	const rawBytes = typeof input === "string" ? readFileSync(input) : input;
 	const data = new Uint8Array(rawBytes.buffer, rawBytes.byteOffset, rawBytes.byteLength);
 
 	const pdfjs = await import("pdfjs-dist/legacy/build/pdf.mjs");

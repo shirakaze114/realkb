@@ -95,7 +95,7 @@ export class SourceContentViewer {
 			`Status: ${this.source.status}`,
 			this.source.failingStep ? `Failing step: ${this.source.failingStep}` : "",
 			this.source.error ? `Error: ${this.source.error}` : "",
-			`Original path: ${this.source.originalPath}`,
+			`${this.source.objectRelPath === undefined ? "Zotero PDF indexed from" : "Original path"}: ${this.source.originalPath}`,
 			"",
 			"No extracted page text or indexed chunks are stored for this source yet.",
 		]

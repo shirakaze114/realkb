@@ -18,7 +18,7 @@
 - `realkb_import({ kb, paths, allow_ext?, run_in_background?, timeout? })`: Import files or directories into an explicit target KB.
 - `realkb_search({ query, kbs?, limit? })`: Hybrid vector + BM25 keyword search across connected KBs, with summary routing when configured. Results are original passages, not summaries.
 - `realkb_read({ ref, chunk?, neighbors?, pageStart?, pageEnd? })`: Read surrounding chunks (`chunk ± neighbors`) or 1-based PDF page ranges (`pageStart`..`pageEnd`) in a connected KB.
-- `realkb_source_info({ ref })`: Resolve a citation/reference (`001_c676ea9`, `[rkb:001_c676ea9p7]`, `001:c676ea9`) to metadata and stored original file path. Works even when that KB is disconnected, without connecting it.
+- `realkb_source_info({ ref })`: Resolve a citation/reference (`001_c676ea9`, `[rkb:001_c676ea9p7]`, `001:c676ea9`) to metadata and the original file path when available. Works even when that KB is disconnected, without connecting it.
 
 ## Importing Files & Directories (`realkb_import`)
 
@@ -45,4 +45,5 @@ Users can also manage KBs directly in the TUI with `/realkb manage` (2-pane KB/s
 
 - `/realkb config` lets the user choose a fixed Pi **Summary model** or turn summaries off. The footer asks for a model if one isn't configured. When enabled, imports send representative excerpts to the selected model in addition to separate embedding requests.
 - `/realkb summaries <kb>` sends stored text excerpts to the user-selected Pi model to generate missing keyword-searchable summaries.
+- `/realkb zotero connect [kb]` and `/realkb zotero refresh [kb]` are interactive, read-only Zotero integration commands. They preview one local collection and update realkb without copying PDFs or writing to Zotero. If an indexed attachment moves or changes, direct users to refresh rather than substituting a newer PDF for an older citation.
 - `/realkb rebuild-vectors <kb>` regenerates vectors for already indexed text and existing summaries (when enabled) using the currently configured embedding service. It does not generate summaries. Use it after switching providers or models; there is no need to re-import those files. This is a user command, not an agent tool.
