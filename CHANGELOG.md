@@ -4,6 +4,9 @@ All notable changes to `realkb` will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **`realkb_zotero` agent tool**: Link or refresh a Zotero collection with the same interactive preview and approval as `/realkb zotero`.
+
 ## [0.3.0] - 2026-11-27
 
 ### Added

@@ -523,6 +523,7 @@ describe("import pipeline, hybrid search, read, source_info, and Pi extension", 
 		assert.ok(tools.has("realkb_search"));
 		assert.ok(tools.has("realkb_read"));
 		assert.ok(tools.has("realkb_source_info"));
+		assert.ok(tools.has("realkb_zotero"));
 		assert.ok(commands.has("realkb"));
 		assert.ok(markdownTransformer);
 
@@ -824,7 +825,7 @@ describe("import pipeline, hybrid search, read, source_info, and Pi extension", 
 		}
 		assert.deepEqual(activeTools, ["read", "bash", "edit", "write"]);
 
-		// Successful read of docs/agent.md activates all 7 realkb_* tools without modifying existing active tools order
+		// Successful read of docs/agent.md activates all realkb_* tools without modifying existing active tools order
 		for (const h of handlers.get("tool_result") ?? []) {
 			await h({ type: "tool_result", toolName: "read", input: { path: "docs/agent.md" }, isError: false }, mockCtx);
 		}
@@ -840,6 +841,7 @@ describe("import pipeline, hybrid search, read, source_info, and Pi extension", 
 			"realkb_search",
 			"realkb_read",
 			"realkb_source_info",
+			"realkb_zotero",
 		]);
 
 		// Creating & disconnecting a KB does NOT alter sections.realkb (preserving prompt cache)

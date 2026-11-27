@@ -15,6 +15,7 @@
 - `realkb_list`: List all local KBs and current-session connection status (does not leak document titles of disconnected KBs).
 - `realkb_create({ name, connect? })`: Create a new KB with a permanent 3-digit ID (`001`, `002`, ...).
 - `realkb_connect({ kbs, action? })`: Connect (`"connect"`, default) or `"disconnect"` KBs by ID or name.
+- `realkb_zotero({ action, kb })`: Link a local Zotero collection (`"connect"`) or update an existing link (`"refresh"`). This is separate from connecting a KB to the Pi session.
 - `realkb_import({ kb, paths, allow_ext?, run_in_background?, timeout? })`: Import files or directories into an explicit target KB.
 - `realkb_search({ query, kbs?, limit? })`: Hybrid vector + BM25 keyword search across connected KBs, with summary routing when configured. Results are original passages, not summaries.
 - `realkb_read({ ref, chunk?, neighbors?, pageStart?, pageEnd? })`: Read surrounding chunks (`chunk ± neighbors`) or 1-based PDF page ranges (`pageStart`..`pageEnd`) in a connected KB.
@@ -32,6 +33,12 @@
   - `run_in_background` defaults to `true` for 2+ files (and single-file imports auto-promote to background after `timeout` seconds, default `15`).
   - When a job runs in the background, **do not poll in a loop** — Pi delivers one `<realkb-notification>` message when the import finishes.
 
+## Zotero Connect (`realkb_zotero`)
+
+- Call only at the user’s request and specify the realkb KB by ID or name. On `"connect"`, the user chooses the Zotero collection in the dialog; `"refresh"` uses the saved link.
+- Both actions use the same PDF change preview and explicit confirmation as `/realkb zotero`, even in `yolo` mode. A session without dialogs cannot apply changes.
+- The tool updates realkb only, without copying PDFs, writing to Zotero, or connecting the KB to the session. If the user wants to search or read it afterwards, use `realkb_connect` separately.
+
 ## Citations & Reading Rules
 
 - Cite every fact retrieved from `realkb_search` or `realkb_read` using its bare page citation:
@@ -45,5 +52,5 @@ Users can also manage KBs directly in the TUI with `/realkb manage` (2-pane KB/s
 
 - `/realkb config` lets the user choose a fixed Pi **Summary model** or turn summaries off. The footer asks for a model if one isn't configured. When enabled, imports send representative excerpts to the selected model in addition to separate embedding requests.
 - `/realkb summaries <kb>` sends stored text excerpts to the user-selected Pi model to generate missing keyword-searchable summaries.
-- `/realkb zotero connect [kb]` and `/realkb zotero refresh [kb]` are interactive, read-only Zotero integration commands. They preview one local collection and update realkb without copying PDFs or writing to Zotero. If an indexed attachment moves or changes, direct users to refresh rather than substituting a newer PDF for an older citation.
+- `/realkb zotero connect [kb]` and `/realkb zotero refresh [kb]` are interactive, read-only Zotero integration commands. They preview one local collection and update realkb without copying PDFs or writing to Zotero. If an indexed attachment moves or changes, refresh at the user’s request rather than substituting a newer PDF for an older citation.
 - `/realkb rebuild-vectors <kb>` regenerates vectors for already indexed text and existing summaries (when enabled) using the currently configured embedding service. It does not generate summaries. Use it after switching providers or models; there is no need to re-import those files. This is a user command, not an agent tool.

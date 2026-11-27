@@ -4,9 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import { pathToFileURL } from "node:url";
-import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionCommandContext, ExtensionToolContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import realkbExtension from "../extensions/realkb/index.ts";
 import { handleZoteroCommand } from "../extensions/realkb/zotero-ui.ts";
-import { loadConfig } from "../src/config.ts";
+import { loadConfig, saveConfig } from "../src/config.ts";
 import { Embedder } from "../src/embedder.ts";
 import { applyZoteroRefresh, getSourceInfo, importPdfsToKb, linkifyCitationsInMarkdown, readFromKb, searchConnectedKbs } from "../src/engine.ts";
 import { cleanupUnreferencedObjects, createKb, listSourcesInKb, type KbMeta } from "../src/storage.ts";
@@ -273,5 +274,97 @@ describe("Zotero Connect", () => {
 		await handleZoteroCommand(`connect ${kb.id}`, ctx, rootDir, run, fixture.client);
 		assert.equal(loadZoteroConnection(rootDir, kb.id)?.collection.key, collectionKey);
 		assert.ok(notices.some((line) => line.includes("0 failed")));
+	});
+
+	it("lets the agent connect and refresh with the same preview and confirmation, even in yolo mode", async () => {
+		const oldRoot = process.env.REALKB_DIR;
+		const oldFetch = globalThis.fetch;
+		const tools = new Map<string, ToolDefinition<any>>();
+		realkbExtension({
+			on() {}, registerCommand() {}, registerMarkdownTransformer() {}, registerMessageRenderer() {},
+			registerTool(tool: ToolDefinition<any>) { tools.set(tool.name, tool); },
+		} as unknown as ExtensionAPI);
+
+		const prompts: string[] = [];
+		const warnings: string[] = [];
+		let confirm = false;
+		let abortOnConfirm: AbortController | undefined;
+		const ctx = {
+			hasUI: true,
+			ui: {
+				select: async (title: string, options: string[]) => {
+					prompts.push(title, ...options);
+					return options.find((o) => o.startsWith("Continue") || o.startsWith("Research group (") || o.startsWith("Research papers ["));
+				},
+				confirm: async (title: string, detail: string) => {
+					prompts.push(title, detail);
+					abortOnConfirm?.abort();
+					return confirm;
+				},
+				notify: (message: string) => warnings.push(message), setStatus() {},
+			},
+		} as unknown as ExtensionToolContext;
+		const tool = tools.get("realkb_zotero")!;
+		const invoke = (action: "connect" | "refresh", context = ctx, signal?: AbortSignal) =>
+			tool.execute("zotero-call", { action, kb: kb.id }, signal, undefined, context);
+		try {
+			process.env.REALKB_DIR = rootDir;
+			config.approvalMode = "yolo";
+			config.summary = { mode: "off" };
+			config.embedding.dimensions = 32;
+			saveConfig(config, rootDir);
+			globalThis.fetch = async (input, init) => {
+				const url = new URL(String(input));
+				if (url.hostname === "localhost") return fixture.request(input, init);
+				assert.equal(url.origin, "https://embedding.invalid");
+				assert.equal(init?.method, "POST");
+				embeddingCalls++;
+				const body = JSON.parse(String(init?.body)) as { input: string[]; dimensions: number };
+				assert.equal(body.dimensions, 32);
+				const embedding = Array.from({ length: body.dimensions }, (_, i) => Number(i === 0));
+				return Response.json({ data: body.input.map((_, index) => ({ index, embedding })) });
+			};
+
+			const requestCount = fixture.requests.length;
+			const noUi = await invoke("connect", { ...ctx, hasUI: false });
+			assert.deepEqual(noUi.details, { action: "connect", status: "ui-required" });
+			assert.equal(fixture.requests.length, requestCount);
+			assert.deepEqual((await invoke("connect")).details, { action: "connect", status: "declined" });
+			assert.ok(prompts.some((line) => line.includes(`Add: Paper ${primary}`)));
+			assert.ok(prompts.some((line) => line.includes("https://embedding.invalid")));
+			assert.equal(loadZoteroConnection(rootDir, kb.id), undefined);
+			assert.equal(embeddingCalls, 0);
+
+			confirm = true;
+			abortOnConfirm = new AbortController();
+			assert.deepEqual((await invoke("connect", ctx, abortOnConfirm.signal)).details, { action: "connect", status: "cancelled" });
+			assert.equal(loadZoteroConnection(rootDir, kb.id), undefined);
+			assert.equal(embeddingCalls, 0);
+			abortOnConfirm = undefined;
+			const linked = await invoke("connect");
+			assert.deepEqual(linked.details, { action: "connect", status: "applied" });
+			assert.match(JSON.stringify(linked.content), /1 indexed\/linked/, warnings.join("\n"));
+			assert.doesNotMatch(JSON.stringify(linked), /Paper PDF00001|original \(match\)/);
+			assert.deepEqual(refs().map((a) => a.key), [primary]);
+			assert.ok(embeddingCalls > 0);
+			const listed = await tools.get("realkb_list")!.execute("list-call", {}, undefined, undefined, ctx);
+			assert.match(JSON.stringify(listed.content), /\[disconnected\]/);
+			assert.deepEqual((await invoke("refresh")).details, { action: "refresh", status: "unchanged" });
+
+			fixture.members = [];
+			fixture.version++;
+			confirm = false;
+			assert.deepEqual((await invoke("refresh")).details, { action: "refresh", status: "declined" });
+			assert.ok(prompts.some((line) => line.includes(`Remove from realkb: Paper ${primary}`)));
+			assert.equal(refs().length, 1);
+			confirm = true;
+			assert.deepEqual((await invoke("refresh")).details, { action: "refresh", status: "applied" });
+			assert.equal(refs().length, 0);
+			assert.deepEqual(readFileSync(original), originalBytes);
+		} finally {
+			globalThis.fetch = oldFetch;
+			if (oldRoot === undefined) delete process.env.REALKB_DIR;
+			else process.env.REALKB_DIR = oldRoot;
+		}
 	});
 });

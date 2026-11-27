@@ -41,6 +41,7 @@ Local knowledge bases for [Pi](https://github.com/earendil-works/pi) with sessio
 - `realkb_list` — List local KBs and their current-session connection status (without exposing disconnected KB contents)
 - `realkb_create` — Create a new KB (asks for approval by default)
 - `realkb_connect` — Connect or disconnect KBs for the current session
+- `realkb_zotero({ action, kb })` — Link (`connect`) or refresh a Zotero collection using the same interactive preview and confirmation as `/realkb zotero`
 - `realkb_import` — Import `.pdf`, `.md`, or `.txt` files or directories recursively into an explicit target KB (single `.pdf`/`.md`/`.txt` files need no `allow_ext`; directories default to `.pdf` only unless `allow_ext: ["md", "txt"]` is passed; runs in the background by default when importing 2+ files)
 - `realkb_search` — Summary-first hybrid search across connected KBs, returning original passages
 - `realkb_read` — Read surrounding chunks (`chunk ± neighbors`) or PDF page ranges from a connected KB
@@ -86,6 +87,8 @@ Rebuild covers already indexed chunks only; use the normal retry/import flow for
 2. Create or choose a target realkb library, then run `/realkb zotero connect <kb>`. Pick a personal or group collection. Only the selected collection is included, not its subcollections.
 3. Review the PDF list, including attachments that are not available on disk, then confirm. realkb stores the attachment keys, file hashes, text, and indexes, and does not make a PDF copy. No Zotero plugin, API key, or write permission is needed. Your configured embedding provider receives new indexable text; if summaries are enabled, the selected Pi model also receives document excerpts.
 4. Run `/realkb zotero refresh <kb>` after changing the collection. Moves with unchanged bytes keep the same index and citations. Content changes are reindexed; the old entry is kept if its replacement fails. Missing downloads are skipped, not treated as removals. Confirmed removals affect only collection references in realkb, not Zotero files or manually imported copies.
+
+You can also ask the agent to link or refresh a collection in chat. Whether you use the slash command or the agent tool, you review the same preview and explicitly approve changes. The agent tool requires an interactive session, even in `yolo` mode.
 
 A KB can link to one collection. This doesn't change which KBs are connected to the Pi session. Until you refresh a moved or changed attachment, old indexed text can still be read, but realkb doesn't offer a PDF link if it cannot verify a matching file at the saved path. If you need an independent snapshot, import the PDF normally (even if already indexed via Zotero).
 

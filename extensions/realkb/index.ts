@@ -68,7 +68,7 @@ import { openManageOverlay } from "./manage-ui.ts";
 import { openSearchOverlay } from "./search-ui.ts";
 import { openSettingsOverlay } from "./settings-ui.ts";
 import { createPiSummarizer, findSummaryModel } from "./summarizer.ts";
-import { handleZoteroCommand } from "./zotero-ui.ts";
+import { handleZoteroCommand, runZoteroAction, ZOTERO_ACTIONS } from "./zotero-ui.ts";
 
 const SUBCOMMANDS: Array<{ name: string; description: string }> = [
 	{ name: "manage", description: "Open the interactive TUI manager for KBs, sources, and import jobs" },
@@ -127,6 +127,7 @@ const REALKB_TOOL_NAMES = [
 	"realkb_search",
 	"realkb_read",
 	"realkb_source_info",
+	"realkb_zotero",
 ] as const;
 
 function tryRealpath(p: string): string {
@@ -153,7 +154,7 @@ function isAgentGuideReadPath(rawPath: unknown, cwd: string): boolean {
 
 function buildSystemPromptSection(): string {
 	return [
-		"realkb (local PDF/Markdown/text knowledge bases — read this guide only when the user asks about `kb`, `realkb`, knowledge bases, saved PDFs/papers, or `[rkb:...]` citations):",
+		"realkb (local PDF/Markdown/text knowledge bases — read this guide only when the user asks about `kb`, `realkb`, knowledge bases, Zotero, saved PDFs/papers, or `[rkb:...]` citations):",
 		`- Agent guide: ${AGENT_GUIDE_PATH} (reading this file with \`read\` activates the \`realkb_*\` tools)`,
 	].join("\n");
 }
@@ -610,6 +611,27 @@ export default function realkbExtension(pi: ExtensionAPI): void {
 					connectedKbs: sessionState.getConnectedKbs(),
 				},
 			};
+		},
+	});
+
+	reg({
+		name: "realkb_zotero",
+		label: "realkb zotero",
+		description:
+			"Link a local Zotero collection to an existing realkb KB, or refresh a linked collection. Opens the same collection picker (connect), PDF change preview, and user confirmation as /realkb zotero. Does not copy PDFs, write to Zotero, or connect the KB to the Pi session. Only call at the user's request.",
+		parameters: Type.Object({
+			action: StringEnum(ZOTERO_ACTIONS, { description: "Connect a new collection or refresh the existing link" }),
+			kb: Type.String({ minLength: 1, description: "Explicit target realkb KB ID (e.g. '001') or name" }),
+		}),
+		async execute(_id, params, signal, onUpdate, ctx) {
+			const actionSignal = signal && ctx.signal && signal !== ctx.signal ? AbortSignal.any([signal, ctx.signal]) : signal ?? ctx.signal;
+			const result = await runZoteroAction(params, ctx, getRootDir(), (title, work) => {
+				actionSignal?.throwIfAborted();
+				onUpdate?.({ content: textContent(title), details: undefined });
+				return work(actionSignal);
+			}, undefined, actionSignal);
+			if (result.warnings?.length) ctx.ui.notify(result.warnings.join("\n"), "warning");
+			return { content: textContent(result.message), details: { action: params.action, status: result.status } };
 		},
 	});
 

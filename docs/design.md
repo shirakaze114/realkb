@@ -31,7 +31,7 @@
 
 - Keep sources safe, help the agent find evidence, and keep everything else simple.
 - Original PDFs are the authority; extracted text and search data help locate and read evidence, not replace the source.
-- Agent-facing tools first; a management UI can follow after V1.
+- Provide `/realkb …` commands for users and corresponding `realkb_*` tools for agent-operated workflows. Both interfaces should share operation logic and approval checks.
 - Keep the user's library local and independent of projects. Local storage does not imply offline processing when using a remote embedding API.
 - Prefer a useful, focused V1 over perfect layout reconstruction or diagram understanding.
 - Make sources traceable and limitations visible; do not silently present incomplete extraction as complete.
@@ -198,7 +198,7 @@ Search text
 ## Future scope — not for v1
 
 - **Implemented (`/realkb manage`, `/realkb search`, & `/realkb config`)**: Interactive 2-pane, 2-tab TUI overlay (`/realkb manage`, modeled after `realtasks`'s `/tasks` TUI) to browse/create/rename/delete KBs, inspect/view/import/retry/remove sources, search within a KB (`/`), toggle session connections, run `objects/` cleanup, and view/control import job logs; dedicated `/realkb search [query]` TUI page with scope switching, passage preview, and full source content viewer (`Enter`); separate `SettingsList` overlay for `/realkb config` / `/realkb settings`.
-- **Implemented (`/realkb zotero connect`, `/realkb zotero refresh`)**: Reference-only indexing for local Zotero 10+ PDF attachments, with manual, previewed refresh; no Zotero writes or PDF copying. Recursive collection sync and background refresh are out of scope.
+- **Implemented (`/realkb zotero connect`, `/realkb zotero refresh`, `realkb_zotero`)**: Reference-only indexing for local Zotero 10+ PDF attachments. User and agent entry points share the collection picker, preview, and mandatory confirmation; no Zotero writes or PDF copying. Recursive collection sync and background refresh are out of scope.
 - Knowledge-connect (meaning and scope to be clarified).
 - Per-KB embedding-model selection and multi-model retrieval.
 
